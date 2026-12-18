@@ -10,9 +10,11 @@ public final class AppPreferences {
         static let hotKeyData = "WeComLoginHelper.hotKeySpec"
         static let legacyHotKeyPreset = "WeComLoginHelper.hotKeyPreset"
         static let autoConfirm = "WeComLoginHelper.autoConfirm"
+        static let autoLoginOnQR = "WeComLoginHelper.autoLoginOnQR"
         static let closeConfirmWindow = "WeComLoginHelper.closeConfirmWindow"
         static let restoreChat = "WeComLoginHelper.restoreChat"
         static let keepHiddenAfter = "WeComLoginHelper.keepHiddenAfter"
+        static let interceptWeComCloseToHide = "WeComLoginHelper.interceptWeComCloseToHide"
         static let allowedHostsText = "WeComLoginHelper.allowedHostsText"
         static let trustedConfirmHostsText = "WeComLoginHelper.trustedConfirmHostsText"
     }
@@ -84,6 +86,11 @@ public final class AppPreferences {
         set { UserDefaults.standard.set(newValue, forKey: Key.autoConfirm) }
     }
 
+    public var autoLoginOnQR: Bool {
+        get { boolOrDefault(Key.autoLoginOnQR, defaultValue: true) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.autoLoginOnQR) }
+    }
+
     public var closeConfirmWindow: Bool {
         get { boolOrDefault(Key.closeConfirmWindow, defaultValue: true) }
         set { UserDefaults.standard.set(newValue, forKey: Key.closeConfirmWindow) }
@@ -97,6 +104,11 @@ public final class AppPreferences {
     public var keepHiddenAfter: Bool {
         get { boolOrDefault(Key.keepHiddenAfter, defaultValue: true) }
         set { UserDefaults.standard.set(newValue, forKey: Key.keepHiddenAfter) }
+    }
+
+    public var interceptWeComCloseToHide: Bool {
+        get { boolOrDefault(Key.interceptWeComCloseToHide, defaultValue: false) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.interceptWeComCloseToHide) }
     }
 
     public var allowedHostsText: String {
@@ -125,6 +137,24 @@ public final class AppPreferences {
     public var effectiveTrustedConfirmHosts: Set<String> {
         let custom = customConfirmHostsSet
         return custom.isEmpty ? allowedHostsSet : custom
+    }
+
+    public func addAllowedHost(_ host: String) {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+
+        if !allowedHostsSet.contains(normalized) {
+            var updated = allowedHostsSet
+            updated.insert(normalized)
+            allowedHostsText = updated.sorted().joined(separator: ", ")
+        }
+
+        if isUsingCustomConfirmHosts,
+           !URLValidator.hostMatches(normalized, allowedPatterns: customConfirmHostsSet) {
+            var updatedConfirm = customConfirmHostsSet
+            updatedConfirm.insert(normalized)
+            trustedConfirmHostsText = updatedConfirm.sorted().joined(separator: ", ")
+        }
     }
 
     private func parseHosts(_ text: String) -> Set<String> {

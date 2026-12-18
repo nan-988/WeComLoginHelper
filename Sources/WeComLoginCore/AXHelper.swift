@@ -114,18 +114,66 @@ public enum AXHelper {
         recurse(root, 0)
     }
 
+    // Batch each row node into one cross-process request. Some clients only support individual reads.
+    static func walkRow(_ root: AXUIElement, maxDepth: Int, maxNodes: Int,
+                        role: String, attribute name: String, visit: (AXUIElement, String) -> Void) {
+        let names = [kAXRoleAttribute, kAXChildrenAttribute, name] as CFArray
+        var remaining = maxNodes
+        func scan(_ el: AXUIElement, depth: Int) {
+            guard remaining > 0 else { return }
+            remaining -= 1
+            var raw: CFArray?
+            let children: [AXUIElement]
+            if AXUIElementCopyMultipleAttributeValues(el, names, [], &raw) == .success,
+               let values = raw as? [AnyObject], values.count == 3, let kind = values[0] as? String {
+                if kind == role {
+                    let text = (values[2] as? String) ?? (values[2] as? URL)?.absoluteString
+                    visit(el, text ?? stringAttribute(el, name))
+                }
+                if let list = values[1] as? [AXUIElement] {
+                    children = list
+                } else {
+                    // An individual attribute may fail even when the batch succeeds.
+                    var error = AXError.success
+                    if CFGetTypeID(values[1]) == AXValueGetTypeID(),
+                       AXValueGetValue(values[1] as! AXValue, .axError, &error),
+                       error == .attributeUnsupported || error == .noValue {
+                        children = []
+                    } else {
+                        children = AXHelper.children(of: el)
+                    }
+                }
+            } else {
+                if stringAttribute(el, kAXRoleAttribute) == role { visit(el, stringAttribute(el, name)) }
+                children = AXHelper.children(of: el)
+            }
+            guard depth < maxDepth else { return }
+            for child in children {
+                if remaining == 0 { break }
+                scan(child, depth: depth + 1)
+            }
+        }
+        scan(root, depth: 0)
+    }
+
     public static func walk(_ root: AXUIElement, maxDepth: Int = 14, maxNodes: Int = 2000, visit: (AXUIElement) -> Bool) {
         walkControl(root, maxDepth: maxDepth, maxNodes: maxNodes) { el in
             visit(el) ? .descend : .stop
         }
     }
 
-    public static func postReturnKey(to pid: pid_t) -> Bool {
+    package static func returnEvents() -> (CGEvent, CGEvent)? {
         let returnKeyCode: CGKeyCode = 36
-        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: returnKeyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: returnKeyCode, keyDown: false) else {
-            return false
-        }
+        guard let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: returnKeyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: returnKeyCode, keyDown: false) else { return nil }
+        down.flags = []
+        up.flags = []
+        return (down, up)
+    }
+
+    public static func postReturnKey(to pid: pid_t) -> Bool {
+        guard let (down, up) = returnEvents() else { return false }
         down.postToPid(pid)
         usleep(20_000)
         up.postToPid(pid)

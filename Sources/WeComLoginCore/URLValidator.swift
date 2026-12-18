@@ -56,20 +56,20 @@ public enum URLValidator {
     ) -> AuthURLValidationResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let components = URLComponents(string: trimmed) else {
-            return AuthURLValidationResult(isValid: false, url: nil, host: nil, keyLength: 0, reason: "Invalid URL format")
+            return AuthURLValidationResult(isValid: false, url: nil, host: nil, keyLength: 0, reason: "不是有效的网址格式")
         }
 
         if components.user != nil || components.password != nil {
-            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "URL must not contain userinfo")
+            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "网址包含不安全的账号信息")
         }
 
         let scheme = components.scheme?.lowercased() ?? ""
         guard scheme == "https" else {
-            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "Scheme must be https")
+            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "仅支持安全的 HTTPS 网址")
         }
 
         if let port = components.port, port != 443 {
-            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "Unexpected port: \(port)")
+            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "不支持非标准端口（\(port)）")
         }
 
         let normalizedAllowed = Set(
@@ -78,23 +78,23 @@ public enum URLValidator {
                 .filter { !$0.isEmpty }
         )
         guard !normalizedAllowed.isEmpty else {
-            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "No allowed QR host configured")
+            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "尚未配置允许的扫码域名")
         }
 
         let host = components.host?.lowercased() ?? ""
         guard hostMatches(host, allowedPatterns: normalizedAllowed) else {
-            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "Host not allowed: \(host)")
+            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "域名 \(host) 不在白名单中")
         }
 
         let path = components.path
         guard !path.isEmpty, path != "/" else {
-            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "Unexpected root path")
+            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "不是有效的扫码登录链接")
         }
 
         if let reqPrefix = requiredPathPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
            !reqPrefix.isEmpty,
            !path.hasPrefix(reqPrefix) {
-            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "Unexpected path: \(path)")
+            return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "链接路径不符合校验规则")
         }
 
         let items = components.queryItems ?? []
@@ -104,23 +104,23 @@ public enum URLValidator {
            !reqParam.isEmpty {
             let matchingItems = items.filter { $0.name == reqParam }
             guard matchingItems.count == 1 else {
-                let reason = matchingItems.isEmpty ? "Missing \(reqParam) parameter" : "Duplicate \(reqParam) parameter"
+                let reason = matchingItems.isEmpty ? "缺少登录参数（\(reqParam)）" : "登录参数重复（\(reqParam)）"
                 return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: reason)
             }
             let val = matchingItems[0].value ?? ""
             guard !val.isEmpty, val.trimmingCharacters(in: .whitespacesAndNewlines) == val else {
-                return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "Empty or whitespace \(reqParam) parameter")
+                return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "登录参数为空")
             }
             keyLength = val.count
         } else {
             let keyItems = items.filter { $0.name == "key" }
             if keyItems.count > 1 {
-                return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "Duplicate key parameter")
+                return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "登录参数重复（key）")
             }
             if let onlyKey = keyItems.first {
                 let val = onlyKey.value ?? ""
                 guard !val.isEmpty, val.trimmingCharacters(in: .whitespacesAndNewlines) == val else {
-                    return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "Empty or whitespace key parameter")
+                    return AuthURLValidationResult(isValid: false, url: nil, host: components.host, keyLength: 0, reason: "登录参数为空（key）")
                 }
             }
 

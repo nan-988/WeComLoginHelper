@@ -1,15 +1,20 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
-import WeComLoginCore
+import UniformTypeIdentifiers
+@preconcurrency import WeComLoginCore
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = AppPreferences.shared
+    private let trafficLightGuard = WeComTrafficLightGuard()
     private var statusItem: NSStatusItem!
     private var hotKeyManager: HotKeyManager!
     private var settingsController: SettingsWindowController?
+    private var overlayController: SelectionOverlayController?
     private var isRunning = false
-    private var statusText = "状态：就绪"
+    private var statusText = "状态：已就绪"
     private var resetIconWorkItem: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -22,8 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
+        PinWindowManager.shared.onCountChanged = { [weak self] in
+            guard let self, let menu = self.statusItem.menu else { return }
+            self.rebuildMenu(menu)
+        }
+
         hotKeyManager = HotKeyManager { [weak self] in
-            self?.triggerLogin()
+            self?.triggerSmartCapture()
         }
         if !hotKeyManager.register(prefs.hotKey) {
             statusText = "⚠️ 快捷键 \(prefs.hotKey.displayString) 冲突，请在偏好设置修改"
@@ -32,7 +42,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 body: "「\(prefs.hotKey.displayString)」已被其他应用占用，请在偏好设置中更换。"
             )
         }
+        syncTrafficLightGuard()
         rebuildMenu(menu)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        trafficLightGuard.stop()
+    }
+
+    private func syncTrafficLightGuard() {
+        if prefs.interceptWeComCloseToHide {
+            _ = trafficLightGuard.start()
+        } else {
+            trafficLightGuard.stop()
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -46,11 +69,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
 
-        let loginTitle = isRunning ? "正在后台认证..." : "框选二维码登录（\(prefs.hotKey.displayString)）"
-        let loginItem = NSMenuItem(title: loginTitle, action: #selector(onSelectLogin), keyEquivalent: "")
-        loginItem.target = self
-        loginItem.isEnabled = !isRunning
-        menu.addItem(loginItem)
+        let smartTitle = isRunning ? "正在后台处理…" : "框选截图 / 扫码登录（\(prefs.hotKey.displayString)）"
+        let smartItem = NSMenuItem(title: smartTitle, action: #selector(onSelectSmartCapture), keyEquivalent: "")
+        smartItem.target = self
+        smartItem.isEnabled = !isRunning && overlayController == nil
+        menu.addItem(smartItem)
+
+        let screenCapGranted = ScreenCaptureService.hasScreenRecordingPermission()
+        if !screenCapGranted {
+            let legacyItem = NSMenuItem(title: "备用：仅扫码登录（免录屏权限）", action: #selector(onSelectLegacyLogin), keyEquivalent: "")
+            legacyItem.target = self
+            legacyItem.isEnabled = !isRunning && overlayController == nil
+            menu.addItem(legacyItem)
+        }
+
+        let pinCount = PinWindowManager.shared.count
+        if pinCount > 0 {
+            let closePinsItem = NSMenuItem(title: "关闭全部桌面贴图（\(pinCount) 张）", action: #selector(onCloseAllPins), keyEquivalent: "")
+            closePinsItem.target = self
+            menu.addItem(closePinsItem)
+        }
 
         menu.addItem(.separator())
 
@@ -67,19 +105,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         customChatItem.target = self
         chatMenu.addItem(customChatItem)
 
-        let chatRoot = NSMenuItem(title: "发送会话（\(prefs.targetChat)）", action: nil, keyEquivalent: "")
+        let chatRoot = NSMenuItem(title: "中转会话（\(prefs.targetChat)）", action: nil, keyEquivalent: "")
         chatRoot.submenu = chatMenu
         menu.addItem(chatRoot)
 
-        let prefsItem = NSMenuItem(title: "偏好设置…（快捷键/会话/行为）", action: #selector(onOpenSettings), keyEquivalent: ",")
+        let prefsItem = NSMenuItem(title: "偏好设置…", action: #selector(onOpenSettings), keyEquivalent: ",")
         prefsItem.target = self
         menu.addItem(prefsItem)
 
-        let trusted = AXHelper.isAccessibilityTrusted()
-        let axTitle = trusted ? "辅助功能权限：✅ 已授权" : "辅助功能权限：⚠️ 未授权（点击授权）"
-        let axItem = NSMenuItem(title: axTitle, action: #selector(onCheckAccessibility), keyEquivalent: "")
-        axItem.target = self
-        menu.addItem(axItem)
+        let axTrusted = AXHelper.isAccessibilityTrusted()
+        if axTrusted && screenCapGranted {
+            let readyItem = NSMenuItem(title: "权限状态：已全部就绪", action: nil, keyEquivalent: "")
+            readyItem.isEnabled = false
+            menu.addItem(readyItem)
+        } else {
+            if !axTrusted {
+                let axItem = NSMenuItem(title: "辅助功能权限：未开启（点此去开启）", action: #selector(onCheckAccessibility), keyEquivalent: "")
+                axItem.target = self
+                menu.addItem(axItem)
+            }
+            if !screenCapGranted {
+                let screenCapItem = NSMenuItem(title: "屏幕录制权限：未开启（点此去开启）", action: #selector(onCheckScreenRecording), keyEquivalent: "")
+                screenCapItem.target = self
+                menu.addItem(screenCapItem)
+            }
+        }
 
         menu.addItem(.separator())
 
@@ -96,16 +146,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             prefs: prefs,
             hotKeyManager: hotKeyManager,
             onSettingsChanged: { [weak self] in
-                guard let self, let menu = self.statusItem.menu else { return }
-                self.rebuildMenu(menu)
+                guard let self else { return }
+                self.syncTrafficLightGuard()
+                if let menu = self.statusItem.menu {
+                    self.rebuildMenu(menu)
+                }
             }
         )
         settingsController = controller
         return controller
     }
 
-    @objc private func onSelectLogin() {
-        triggerLogin()
+    @objc private func onSelectSmartCapture() {
+        triggerSmartCapture()
+    }
+
+    @objc private func onSelectLegacyLogin() {
+        triggerLegacyQRLogin()
+    }
+
+    @objc private func onCloseAllPins() {
+        PinWindowManager.shared.closeAll()
     }
 
     @objc private func onSelectChat(_ sender: NSMenuItem) {
@@ -127,6 +188,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func onCheckScreenRecording() {
+        if !ScreenCaptureService.hasScreenRecordingPermission() {
+            ScreenCaptureService.requestScreenRecordingPermission()
+        }
+    }
+
     @objc private func onQuit() {
         NSApplication.shared.terminate(nil)
     }
@@ -136,8 +203,122 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    private func triggerLogin() {
-        guard !isRunning else { return }
+    // MARK: - Unified Smart Capture (Route B)
+
+    private func triggerSmartCapture() {
+        guard !isRunning, overlayController == nil else { return }
+
+        guard ScreenCaptureService.hasScreenRecordingPermission() else {
+            ScreenCaptureService.requestScreenRecordingPermission()
+            statusText = "状态：需要屏幕录制权限"
+            flashIcon("exclamationmark.triangle")
+            Notifier.shared.notify(
+                title: "需要屏幕录制权限",
+                body: "请在系统设置 → 隐私与安全性 → 屏幕录制中勾选「企微登录助手」，或使用菜单栏「兼容模式：系统框选企微登录」。"
+            )
+            return
+        }
+
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let previousFrontApp = (frontApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier) ? nil : frontApp
+
+        // Block repeated hotkeys while the asynchronous snapshot is still being prepared.
+        isRunning = true
+        resetIconWorkItem?.cancel()
+        setStatusIcon("hourglass", tooltip: "正在准备框选")
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isRunning = false }
+            do {
+                let displays = try await ScreenCaptureService.captureAllDisplays()
+                self.overlayController = SelectionOverlayController(
+                    displays: displays,
+                    allowedHosts: self.prefs.allowedHostsSet,
+                    autoLoginOnQR: self.prefs.autoLoginOnQR,
+                    onComplete: { [weak self] action in
+                        guard let self else { return }
+                        self.overlayController = nil
+                        self.setStatusIcon("qrcode.viewfinder", tooltip: "企微登录助手")
+                        self.handleOverlayAction(action, previousFrontApp: previousFrontApp)
+                    }
+                )
+                self.setStatusIcon("viewfinder", tooltip: "拖动框选，按 Esc 取消")
+            } catch {
+                let safeMsg = URLValidator.redactSensitive(error.localizedDescription)
+                self.statusText = "失败：\(String(safeMsg.prefix(40)))"
+                self.flashIcon("exclamationmark.triangle")
+                Notifier.shared.notify(title: "无法启动框选", body: safeMsg)
+            }
+        }
+    }
+
+    private func handleOverlayAction(_ action: OverlayAction, previousFrontApp: NSRunningApplication?) {
+        switch action {
+        case .cancel:
+            break
+
+        case .weComLogin(let url):
+            startBackgroundWeComLogin(url: url, previousFrontApp: previousFrontApp)
+
+        case .trustHostAndLogin(let url, let host):
+            prefs.addAllowedHost(host)
+            if let menu = statusItem.menu {
+                rebuildMenu(menu)
+            }
+            startBackgroundWeComLogin(url: url, previousFrontApp: previousFrontApp)
+
+        case .pin(let image, let screenRect):
+            PinWindowManager.shared.pin(
+                image: image,
+                screenRect: screenRect,
+                onCopy: { [weak self] img in
+                    self?.copyImageToPasteboard(img)
+                },
+                onOCR: { [weak self] img in
+                    self?.performOCRAndCopy(img)
+                },
+                onSave: { [weak self] img in
+                    self?.saveImageWithPanel(img)
+                }
+            )
+            statusText = "状态：已钉在桌面"
+            flashIcon("pin.fill")
+
+        case .copyImage(let image):
+            copyImageToPasteboard(image)
+
+        case .ocr(let image):
+            performOCRAndCopy(image)
+
+        case .save(let image):
+            saveImageWithPanel(image)
+        }
+    }
+
+    private func startBackgroundWeComLogin(url: String, previousFrontApp: NSRunningApplication?) {
+        guard AXHelper.isAccessibilityTrusted() else {
+            promptAccessibilityPermission()
+            statusText = "状态：缺少辅助功能权限"
+            flashIcon("exclamationmark.triangle")
+            Notifier.shared.notify(
+                title: "需要辅助功能权限",
+                body: "请在系统设置中为「企微登录助手」开启辅助功能权限后重试。"
+            )
+            return
+        }
+        isRunning = true
+        statusText = "状态：正在后台认证..."
+        setStatusIcon("hourglass", tooltip: "正在后台完成企微认证...")
+        let options = currentLoginOptions()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.runBackgroundWeComLogin(rawURL: url, options: options)
+        }
+    }
+
+    // MARK: - Legacy Interactive QR Login (Accessibility-Only Fallback)
+
+    private func triggerLegacyQRLogin() {
+        guard !isRunning, overlayController == nil else { return }
 
         guard AXHelper.isAccessibilityTrusted() else {
             promptAccessibilityPermission()
@@ -154,18 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusText = "状态：请框选登录二维码..."
         setStatusIcon("hourglass", tooltip: "正在识别二维码并后台认证...")
 
-        let options = LoginOptions(
-            targetChat: prefs.targetChat,
-            dryRun: false,
-            autoConfirm: prefs.autoConfirm,
-            closeConfirmWindow: prefs.closeConfirmWindow,
-            restoreChat: prefs.restoreChat,
-            stealthHideWeCom: prefs.autoConfirm,
-            keepWeComHiddenAfter: prefs.autoConfirm ? prefs.keepHiddenAfter : false,
-            allowedQRHosts: prefs.allowedHostsSet,
-            trustedConfirmHosts: prefs.effectiveTrustedConfirmHosts
-        )
-
+        let options = currentLoginOptions()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             do {
@@ -173,21 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.async {
                     self.statusText = "状态：正在后台认证..."
                 }
-                let report = try WeComDriver.executeBackgroundLogin(
-                    url: rawURL,
-                    options: options
-                )
-                let sec = String(format: "%.1fs", Double(report.confirmElapsedMs) / 1000.0)
-                let title = report.confirmed ? "已提交登录确认" : "确认页已打开"
-                let body = report.confirmed
-                    ? "已提交「\(report.systemPrompt)」确认（耗时 \(sec)），请在原浏览器查看登录结果。"
-                    : "已打开「\(report.systemPrompt)」确认页，请在企业微信窗口中手动确认。"
-                DispatchQueue.main.async {
-                    self.isRunning = false
-                    self.statusText = "上次：\(report.systemPrompt) (\(sec))"
-                    self.flashIcon("checkmark.circle")
-                    Notifier.shared.notify(title: title, body: body)
-                }
+                self.runBackgroundWeComLogin(rawURL: rawURL, options: options)
             } catch QRScannerError.captureCancelled {
                 DispatchQueue.main.async {
                     self.isRunning = false
@@ -205,6 +361,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
     }
+
+    private func currentLoginOptions() -> LoginOptions {
+        LoginOptions(
+            targetChat: prefs.targetChat,
+            dryRun: false,
+            autoConfirm: prefs.autoConfirm,
+            closeConfirmWindow: prefs.closeConfirmWindow,
+            restoreChat: prefs.restoreChat,
+            stealthHideWeCom: prefs.autoConfirm,
+            keepWeComHiddenAfter: prefs.autoConfirm ? prefs.keepHiddenAfter : false,
+            allowedQRHosts: prefs.allowedHostsSet,
+            trustedConfirmHosts: prefs.effectiveTrustedConfirmHosts
+        )
+    }
+
+    private nonisolated func runBackgroundWeComLogin(rawURL: String, options: LoginOptions) {
+        do {
+            let report = try WeComDriver.executeBackgroundLogin(
+                url: rawURL,
+                options: options
+            )
+            let sec = String(format: "%.1fs", Double(report.confirmElapsedMs) / 1000.0)
+            let title = report.confirmed ? "已提交登录确认" : "确认页已打开"
+            let body = report.confirmed
+                ? "已提交「\(report.systemPrompt)」确认（耗时 \(sec)），请在原浏览器查看登录结果。"
+                : "已打开「\(report.systemPrompt)」确认页，请在企业微信窗口中手动确认。"
+            DispatchQueue.main.async {
+                self.isRunning = false
+                self.statusText = "上次：\(report.systemPrompt) (\(sec))"
+                self.flashIcon("checkmark.circle")
+                Notifier.shared.notify(title: title, body: body)
+            }
+        } catch {
+            let safeMsg = URLValidator.redactSensitive(error.localizedDescription)
+            DispatchQueue.main.async {
+                self.isRunning = false
+                self.statusText = "失败：\(String(safeMsg.prefix(40)))"
+                self.flashIcon("exclamationmark.triangle")
+                Notifier.shared.notify(title: "未完成认证", body: safeMsg)
+            }
+        }
+    }
+
+    // MARK: - Image / OCR / Clipboard Helpers
+
+    private func copyImageToPasteboard(_ cgImage: CGImage) {
+        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([nsImage])
+        statusText = "状态：已复制截图到剪贴板"
+        flashIcon("checkmark.circle")
+    }
+
+    private func performOCRAndCopy(_ cgImage: CGImage) {
+        statusText = "状态：正在离线识别文字..."
+        setStatusIcon("text.viewfinder", tooltip: "正在识别文字...")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let text = try TextRecognizer.recognizeText(from: cgImage)
+                let count = text.count
+                let preview = URLValidator.redactSensitive(String(text.prefix(80)))
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(text, forType: .string)
+                    self.statusText = "已识别并复制 \(count) 字"
+                    self.flashIcon("checkmark.circle")
+                    Notifier.shared.notify(title: "已识别并复制 \(count) 字", body: preview)
+                }
+            } catch {
+                let safeMsg = URLValidator.redactSensitive(error.localizedDescription)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.statusText = "OCR：\(String(safeMsg.prefix(36)))"
+                    self.flashIcon("exclamationmark.triangle")
+                    Notifier.shared.notify(title: "未识别到文字", body: safeMsg)
+                }
+            }
+        }
+    }
+
+    private func saveImageWithPanel(_ cgImage: CGImage) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let defaultName = "截图-\(formatter.string(from: Date())).png"
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = defaultName
+        panel.canCreateDirectories = true
+        NSApp.activate(ignoringOtherApps: true)
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            Notifier.shared.notify(title: "保存失败", body: "PNG 编码失败。")
+            return
+        }
+        do {
+            try pngData.write(to: url, options: .atomic)
+            statusText = "已保存：\(url.lastPathComponent)"
+            flashIcon("checkmark.circle")
+        } catch {
+            Notifier.shared.notify(title: "保存失败", body: error.localizedDescription)
+        }
+    }
+
+    // MARK: - Status Icon
 
     private func setStatusIcon(_ symbolName: String, tooltip: String) {
         if let button = statusItem.button {
@@ -224,8 +490,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}

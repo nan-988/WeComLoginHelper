@@ -13,15 +13,15 @@ public enum QRScannerError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .captureCancelled:
-            return "Screen capture was cancelled."
+            return "已取消框选"
         case .captureFailed(let message):
-            return "Screen capture failed: \(message)"
+            return "截图启动失败（\(message)）"
         case .imageLoadFailed:
-            return "Failed to load captured QR image."
+            return "读取截图失败，请重试"
         case .noQRCodeFound:
-            return "No QR code detected in captured image."
+            return "框选区域里没有检测到二维码"
         case .multipleQRCodesFound(let count):
-            return "检测到 \(count) 个二维码，请只框选单个登录二维码。"
+            return "框到了 \(count) 个二维码，请只框选 1 个登录二维码"
         }
     }
 }

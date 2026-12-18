@@ -33,12 +33,14 @@ public final class StealthGuard {
     private let weComPID: pid_t
     private let axApp: AXUIElement
     private let targetFrontApp: NSRunningApplication?
+    private let targetFocusedWindow: AXUIElement?
     private let restoreVisibilityOnStop: Bool
     private let wasHidden: Bool
 
     private let lock = NSLock()
     private var suppressActive = false
     private var stopped = false
+    private var forceHideOnStop = false
 
     private var weComActivatedEvents = 0
     private var weComShownEvents = 0
@@ -60,7 +62,19 @@ public final class StealthGuard {
     ) {
         self.weComPID = weComPID
         self.axApp = AXUIElementCreateApplication(weComPID)
-        self.targetFrontApp = Self.resolveNonWeComFrontApp(weComPID: weComPID, preferred: previousFrontApp)
+        let resolvedTarget = Self.resolveNonWeComFrontApp(weComPID: weComPID, preferred: previousFrontApp)
+        self.targetFrontApp = resolvedTarget
+        if let target = resolvedTarget {
+            let targetAx = AXUIElementCreateApplication(target.processIdentifier)
+            if let focusedWin = AXHelper.attribute(targetAx, kAXFocusedWindowAttribute),
+               CFGetTypeID(focusedWin) == AXUIElementGetTypeID() {
+                self.targetFocusedWindow = (focusedWin as! AXUIElement)
+            } else {
+                self.targetFocusedWindow = nil
+            }
+        } else {
+            self.targetFocusedWindow = nil
+        }
         self.restoreVisibilityOnStop = restoreVisibilityOnStop
         self.wasHidden = NSRunningApplication(processIdentifier: weComPID)?.isHidden ?? false
     }
@@ -94,6 +108,18 @@ public final class StealthGuard {
         hideWeComImmediate()
     }
 
+    public func forceKeepHiddenOnStop() {
+        lock.lock()
+        forceHideOnStop = true
+        lock.unlock()
+    }
+
+    func waitUntilOffscreen() -> Bool {
+        WeComDriver.waitUntil(timeout: 0.25, interval: 0.025) {
+            Self.countOnScreenLayer0Windows(for: self.weComPID) == 0
+        }
+    }
+
     @discardableResult
     public func stop() -> StealthReport {
         lock.lock()
@@ -106,6 +132,7 @@ public final class StealthGuard {
         suppressActive = false
         let rl = observerRunLoop
         let hasThread = observerThread != nil
+        let shouldForceHide = forceHideOnStop
         lock.unlock()
 
         samplerTimer?.cancel()
@@ -118,7 +145,7 @@ public final class StealthGuard {
             _ = doneSemaphore.wait(timeout: .now() + 1.0)
         }
 
-        if restoreVisibilityOnStop && !wasHidden {
+        if restoreVisibilityOnStop && !wasHidden && !shouldForceHide {
             usleep(120_000)
             _ = AXHelper.setAttribute(kAXHiddenAttribute, value: kCFBooleanFalse, on: axApp)
         } else {
@@ -177,8 +204,15 @@ public final class StealthGuard {
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == weComPID,
            let target = targetFrontApp {
             let targetAx = AXUIElementCreateApplication(target.processIdentifier)
-            _ = AXHelper.setAttribute(kAXFrontmostAttribute, value: kCFBooleanTrue, on: targetAx)
-            _ = target.activate()
+            if let focusedWin = targetFocusedWindow {
+                _ = AXHelper.setAttribute(kAXMainAttribute, value: kCFBooleanTrue, on: focusedWin)
+                _ = AXHelper.setAttribute(kAXFocusedAttribute, value: kCFBooleanTrue, on: focusedWin)
+                _ = AXUIElementPerformAction(focusedWin, kAXRaiseAction as CFString)
+                _ = AXHelper.setAttribute(kAXFrontmostAttribute, value: kCFBooleanTrue, on: targetAx)
+            } else {
+                _ = AXHelper.setAttribute(kAXFrontmostAttribute, value: kCFBooleanTrue, on: targetAx)
+                _ = target.activate()
+            }
         }
         _ = AXHelper.setAttribute(kAXHiddenAttribute, value: kCFBooleanTrue, on: axApp)
         NSRunningApplication(processIdentifier: weComPID)?.hide()

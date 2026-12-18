@@ -61,6 +61,9 @@ public enum WeComDriverError: Error, LocalizedError, Equatable {
     case invalidURL(String)
     case weComNotRunning
     case mainWindowNotFound
+    case backgroundWindowUnavailable
+    case inputFocusUnavailable
+    case windowFocusUnavailable
     case conversationNotFound(String)
     case ambiguousConversation(String, Int)
     case chatSwitchFailed(String)
@@ -83,6 +86,12 @@ public enum WeComDriverError: Error, LocalizedError, Equatable {
             return "企业微信未运行，请先启动并登录企业微信。"
         case .mainWindowNotFound:
             return "未找到可用的企业微信主窗口。"
+        case .backgroundWindowUnavailable:
+            return "无法在后台恢复企微窗口，已停止。请打开企微主窗口，按 ⌘H 隐藏后再扫码。"
+        case .inputFocusUnavailable:
+            return "企微输入框未获得键盘焦点，未投递回车。请检查目标会话是否留有草稿。"
+        case .windowFocusUnavailable:
+            return "企微主窗口未获得键盘焦点（系统可能忽略了焦点请求），未写入链接。请重试一次；仍失败请打开企微主窗口按 ⌘H 隐藏后再扫码。"
         case .conversationNotFound(let name):
             return "未找到目标会话「\(name)」，已停止发送。"
         case .ambiguousConversation(let name, let count):
@@ -96,7 +105,7 @@ public enum WeComDriverError: Error, LocalizedError, Equatable {
         case .composeWriteFailed(let detail):
             return "输入框写入校验失败（\(detail)），已停止发送。"
         case .messageNotDetected:
-            return "已提交一次发送，但未在超时时间内检测到新增链接气泡，未自动重发。"
+            return "已投递一次回车，未检测到新链接，未自动重发。请检查目标会话是否留有草稿。"
         case .confirmWindowTimeout(let detail):
             return detail.isEmpty
                 ? "等待企业微信确认页超时。"
@@ -163,6 +172,7 @@ public enum WeComFlowEngine {
         confirmPollTimeout: TimeInterval = 8.0,
         messageWaitTimeout: TimeInterval = 3.5,
         unrecognizedGracePeriod: TimeInterval = 1.5,
+        onTiming: ((String) -> Void)? = nil,
         onProgress: ((String) -> Void)? = nil
     ) throws -> LoginRunReport {
         let validation = URLValidator.validate(url, allowedHosts: options.allowedQRHosts)
@@ -171,6 +181,21 @@ public enum WeComFlowEngine {
         }
 
         let start = Date()
+        let started = DispatchTime.now().uptimeNanoseconds
+        var stageStart = started
+        var stage: StaticString = "prepare"
+        var timings: [String] = []
+        func advance(to next: StaticString) {
+            let now = DispatchTime.now().uptimeNanoseconds
+            timings.append("\(stage)=\((now - stageStart) / 1_000_000)")
+            stageStart = now
+            stage = next
+        }
+        defer {
+            advance(to: "total")
+            timings.append("total=\((stageStart - started) / 1_000_000)")
+            onTiming?(timings.joined(separator: " "))
+        }
         let before = FocusGuard.capture()
 
         defer {
@@ -179,8 +204,9 @@ public enum WeComFlowEngine {
 
         try backend.prepareMainWindow(onProgress: onProgress)
 
+        advance(to: "locate")
         let chatLookup = backend.locateChat(named: options.targetChat)
-        if chatLookup.matchCount == 0 {
+        if chatLookup.matchCount == 0 && !chatLookup.currentHeaderMatches {
             throw WeComDriverError.conversationNotFound(options.targetChat)
         }
         if chatLookup.matchCount > 1 {
@@ -217,11 +243,13 @@ public enum WeComFlowEngine {
         var didAttemptRestore = false
         defer {
             if options.restoreChat && !chatLookup.currentHeaderMatches && !didAttemptRestore {
+                advance(to: "cleanup")
                 didAttemptRestore = true
                 restoredChat = backend.restorePreviousChatIfStillOn(expectedChat: options.targetChat)
             }
         }
 
+        advance(to: "switchChat")
         if chatLookup.currentHeaderMatches {
             onProgress?("[1/6] 已在「\(options.targetChat)」会话，跳过切换")
         } else {
@@ -233,12 +261,15 @@ public enum WeComFlowEngine {
         }
 
         onProgress?("[2/6] 检查输入框并发送认证链接...")
+        advance(to: "compose")
         let composeState = try backend.ensureComposeInputReady()
         if !composeState.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || composeState.hasAttachments {
             throw WeComDriverError.composeBoxNotEmpty
         }
 
+        advance(to: "baseline")
         let preSendCount = backend.countMatchingMessageLinks(url: url)
+        advance(to: "send")
         try backend.writeComposeTextAndVerify(url, expectedChat: options.targetChat)
 
         guard backend.postReturnOnce() else {
@@ -246,6 +277,7 @@ public enum WeComFlowEngine {
         }
 
         onProgress?("[3/6] 等待消息气泡并打开内置浏览器...")
+        advance(to: "bubble")
         let messageDeadline = Date().addingTimeInterval(messageWaitTimeout)
         var foundMessage = backend.hasNewMatchingMessageLink(url: url, previousCount: preSendCount)
         while !foundMessage && Date() < messageDeadline {
@@ -256,9 +288,11 @@ public enum WeComFlowEngine {
             throw WeComDriverError.messageNotDetected
         }
 
+        advance(to: "open")
         try backend.pressNewMessageLink(url: url, previousCount: preSendCount)
 
         onProgress?("[4/6] 等待登录确认页加载...")
+        advance(to: "page")
         let confirmDeadline = Date().addingTimeInterval(confirmPollTimeout)
         var readyCandidate: ConfirmWindowCandidate?
         var unrecognizedSince: Date?
@@ -321,6 +355,7 @@ public enum WeComFlowEngine {
         }
 
         onProgress?("[5/6] 校验通过（\(systemPrompt)），后台提交确认...")
+        advance(to: "confirm")
         guard targetWindow.hasLoginButton, backend.pressConfirmButton(windowID: targetWindow.id) else {
             throw WeComDriverError.axActionFailed("无法点击确认按钮")
         }
@@ -336,6 +371,7 @@ public enum WeComFlowEngine {
         }
 
         let confirmElapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+        advance(to: "cleanup")
         var closedWindow = false
         if options.closeConfirmWindow {
             closedWindow = backend.closeConfirmWindow(windowID: targetWindow.id)

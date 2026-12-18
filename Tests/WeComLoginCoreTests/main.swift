@@ -1,5 +1,6 @@
 import CoreGraphics
 import CoreImage
+import CoreText
 import Foundation
 import WeComLoginCore
 
@@ -529,6 +530,7 @@ runTest("confirmPageParserStrictGuards") {
 final class MockWeComBackend: WeComFlowBackend {
     var chatMatches: (Int, Bool) = (1, false)
     var selectSucceeds = true
+    var focusAvailable = true
     var currentHeader = "其他同事"
     var composeText = ""
     var composeHasAttachments = false
@@ -565,6 +567,7 @@ final class MockWeComBackend: WeComFlowBackend {
     func inspectComposeBoxIfVisible() -> (text: String, hasAttachments: Bool)? { (composeText, composeHasAttachments) }
     func ensureComposeInputReady() throws -> (text: String, hasAttachments: Bool) { (composeText, composeHasAttachments) }
     func writeComposeTextAndVerify(_ text: String, expectedChat: String) throws {
+        guard focusAvailable else { throw WeComDriverError.inputFocusUnavailable }
         writeCount += 1
         composeText = text
     }
@@ -593,6 +596,201 @@ final class MockWeComBackend: WeComFlowBackend {
 }
 
 let validTestURL = "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=TEST_KEY_123456"
+
+runTest("recentLinksPreserveBaselineAndNewestOrder") {
+    var visited: [Int] = []
+    func links(_ row: Int) -> [Int] {
+        visited.append(row)
+        return row == 15 ? [150, 151] : [row]
+    }
+    let rows = Array(1...15)
+    let all = WeComDriver.recentMatches(in: rows, matches: links)
+    try expect(all == Array(4...14) + [150, 151], "baseline must count every link in the last 12 rows")
+    visited = []
+    let fresh = WeComDriver.recentMatches(in: rows, exceeding: 0, matches: links)
+    try expect(visited == [15] && fresh.last == 151, "newest matching row should end the search")
+    visited = []
+    let repeated = WeComDriver.recentMatches(in: rows, exceeding: 2, matches: links)
+    try expect(visited == [15, 14] && repeated.count == 3 && repeated.last == 151, "must exceed baseline and keep newest match")
+    visited = []
+    let unchanged = WeComDriver.recentMatches(in: rows, exceeding: 13, matches: links)
+    try expect(visited.count == 12 && unchanged.count == 13, "unchanged links must not qualify as new")
+    let absent = WeComDriver.recentMatches(in: rows, exceeding: 0) { $0 < 4 ? [$0] : [] }
+    try expect(absent.isEmpty, "older matches outside the window must be ignored")
+}
+
+runTest("composeGraceOnlyCreditsStableMissingInput") {
+    let start = ContinuousClock.now
+    let partial = WeComDriver.composeGrace(since: start, now: start + .milliseconds(100))
+    try expect(abs(partial - 0.15) < 0.0001, "lookup time must count toward the input grace period")
+    try expect(WeComDriver.composeGrace(since: start, now: start + .milliseconds(300)) == 0, "do not wait twice")
+    try expect(WeComDriver.composeGrace(since: nil, now: start + .seconds(1)) == 0.25, "fresh chat must keep the full wait")
+}
+
+runTest("newMessagePollSkipsHistoryOnlyForFirstTwoMisses") {
+    let rows = Array(1...15)
+    var visited: [Int] = []
+    func check(_ previous: Int, _ attempt: Int, _ hit: Int) -> [Int] {
+        visited = []
+        return WeComDriver.recentMatches(in: rows, exceeding: previous, pollAttempt: attempt) { row in
+            visited.append(row)
+            return row == hit ? [row] : []
+        }
+    }
+    try expect(check(0, 0, 14).isEmpty && visited == [15], "first poll checks only newest row")
+    try expect(check(0, 1, 15) == [15] && visited == [15], "new link should appear without scanning old rows")
+    try expect(check(0, 2, 14) == [14] && visited == [15, 14], "fall back when another message arrives")
+    try expect(check(0, 2, -1).isEmpty && visited.count == 12, "fallback must retain full search window")
+    try expect(check(1, 0, 15).count == 1 && visited.count == 12, "old matching links require the full check")
+}
+
+runTest("conversationTitleIgnoresPreviewAndSkipsUnrelatedGeometry") {
+    var reads = 0
+    func y(_ index: Int) -> CGFloat? { reads += 1; return CGFloat(index) }
+    let texts = [("preview", 20), ("title", 10)]
+    try expect(!WeComDriver.primaryTitleMatches("absent", texts: texts, minY: y) && reads == 0, "unrelated rows must not query frames")
+    try expect(!WeComDriver.primaryTitleMatches("preview", texts: texts, minY: y), "preview text must not select a chat")
+    try expect(WeComDriver.primaryTitleMatches("title", texts: texts, minY: y), "topmost text must win regardless of traversal order")
+}
+
+runTest("primaryTitleMatchesNilFrameSafety") {
+    let items: [(String, CGFloat?)] = [("title", 220), ("preview", nil), ("10:00", 245)]
+    try expect(
+        WeComDriver.primaryTitleMatches("title", texts: items, minY: { $0 }),
+        "nil preview frame must not outrank title at positive y"
+    )
+    try expect(
+        !WeComDriver.primaryTitleMatches("preview", texts: items, minY: { $0 }),
+        "preview with nil frame must not be selected"
+    )
+
+    let allNil: [(String, CGFloat?)] = [("title", nil), ("preview", nil)]
+    try expect(
+        WeComDriver.primaryTitleMatches("title", texts: allNil, minY: { $0 }),
+        "first text should match when all frames are nil"
+    )
+    try expect(
+        !WeComDriver.primaryTitleMatches("preview", texts: allNil, minY: { $0 }),
+        "second text must not match when all frames are nil"
+    )
+}
+
+runTest("pickConversationTableIgnoresRightSidebarAndSupportsNarrowRail") {
+    let win = CGRect(x: 454, y: 151, width: 1060, height: 640)
+    let frames: [CGRect?] = [
+        CGRect(x: 453, y: 224, width: 58, height: 524),  // narrow sidebar dx=-1
+        CGRect(x: 514, y: 151, width: 252, height: 640), // conversation table dx=60
+        CGRect(x: 766, y: 151, width: 450, height: 640), // message table width=450
+        CGRect(x: 1313, y: 214, width: 202, height: 640) // right group member panel dx=859
+    ]
+    let picked = WeComDriver.pickConversationTableIndex(winFrame: win, tableFrames: frames)
+    try expect(picked == 1, "must pick left conversation table at index 1, got \(String(describing: picked))")
+}
+
+runTest("flowEngineProceedsWhenHeaderAlreadyMatchesAndLeftListEmpty") {
+    let mock = MockWeComBackend()
+    mock.chatMatches = (0, true)
+    mock.currentHeader = "文件传输助手"
+    let report = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+    try expect(report.outcome == .submittedConfirmed && report.confirmed, "header-matched chat should succeed even when scrolled out of left list")
+    try expect(mock.selectCount == 0 && mock.restoreCount == 0, "must not select or restore when already on target chat")
+
+    let mockMissing = MockWeComBackend()
+    mockMissing.chatMatches = (0, false)
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mockMissing)
+        throw AssertionFailure(description: "Expected conversationNotFound")
+    } catch let err as WeComDriverError {
+        try expect(err == .conversationNotFound("文件传输助手"), "unexpected error: \(err)")
+    }
+}
+
+runTest("flowTimingContainsOnlyStageNamesAndNumbers") {
+    let mock = MockWeComBackend()
+    var lines: [String] = []
+    _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock, onTiming: { lines.append($0) })
+    let fields = lines.first?.split(separator: " ") ?? []
+    try expect(lines.count == 1 && fields.map { $0.split(separator: "=").first! } ==
+        ["prepare", "locate", "switchChat", "compose", "baseline", "send", "bubble", "open", "page", "confirm", "cleanup", "total"], "missing or unexpected timing fields")
+    try expect(fields.allSatisfy { Int($0.split(separator: "=").last!) != nil }, "timings must contain only milliseconds")
+    mock.composeText = "private draft"
+    lines = []
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock, onTiming: { lines.append($0) })
+        throw AssertionFailure(description: "expected draft refusal")
+    } catch WeComDriverError.composeBoxNotEmpty {
+        try expect(lines.count == 1 && lines[0].contains("compose=") && !lines[0].contains("private") && !lines[0].contains("TEST_KEY"), "failed stage must be recorded without sensitive values")
+    }
+}
+
+runTest("focusRequiresMainWindowBeforeEditor") {
+    var main = false
+    var editor = false
+    var sequence: [String] = []
+    let ok = WeComDriver.establishInputFocus(
+        windowReady: { main }, selectMain: { sequence.append("main"); main = true },
+        editorReady: { editor }, selectEditor: { sequence.append("editor"); editor = main },
+        timeout: 0
+    )
+    try expect(ok && sequence == ["main", "editor"], "establish the window before targeting the editor")
+    let failed = WeComDriver.establishInputFocus(
+        windowReady: { false }, selectMain: {}, editorReady: { true },
+        selectEditor: { sequence.append("unexpected") }, timeout: 0
+    )
+    try expect(!failed && sequence.count == 2, "do not touch an editor in the wrong window")
+    let ignored = WeComDriver.establishInputFocus(
+        windowReady: { true }, selectMain: {}, editorReady: { false }, selectEditor: {}, timeout: 0
+    )
+    try expect(!ignored, "a successful AX request does not prove the responder changed")
+}
+
+runTest("focusRecoversIgnoredWindowAndEditorRequestsOnce") {
+    var windows = 0, editors = 0
+    let ok = WeComDriver.establishInputFocus(
+        windowReady: { windows == 2 }, selectMain: { windows += 1 },
+        editorReady: { editors == 2 }, selectEditor: { editors += 1 }, timeout: 0
+    )
+    try expect(ok && windows == 2 && editors == 2, "recover an ignored focus request before any write")
+}
+
+runTest("focusStopsIfWindowChangesWhileEditorSettles") {
+    var active = true, editors = 0
+    let ok = WeComDriver.establishInputFocus(
+        windowReady: { active }, selectMain: { active = true },
+        editorReady: { false }, selectEditor: { active = false; editors += 1 }, timeout: 0
+    )
+    try expect(!ok && editors == 1, "do not refocus after the target window changes")
+}
+
+runTest("focusReadySkipsWindowAndEditorRequests") {
+    var requests = 0
+    let ok = WeComDriver.establishInputFocus(
+        windowReady: { true }, selectMain: { requests += 1 },
+        editorReady: { true }, selectEditor: { requests += 1 }, timeout: 0
+    )
+    try expect(ok && requests == 0, "an already focused chat needs no extra requests")
+}
+
+runTest("returnEventsHaveNoShortcutModifiers") {
+    guard let (down, up) = AXHelper.returnEvents() else {
+        throw AssertionFailure(description: "events unavailable")
+    }
+    try expect(down.flags.isEmpty && up.flags.isEmpty, "do not inherit held screenshot hotkey modifiers")
+    try expect(down.type == .keyDown && up.type == .keyUp, "expected one Return pair")
+    try expect([down, up].allSatisfy { $0.getIntegerValueField(.keyboardEventKeycode) == 36 }, "wrong key")
+}
+
+runTest("flowEngineMissingFocusNeverPostsReturn") {
+    let mock = MockWeComBackend()
+    mock.focusAvailable = false
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+        throw AssertionFailure(description: "must stop if focus is unavailable")
+    } catch WeComDriverError.inputFocusUnavailable {
+        try expect(mock.writeCount == 0 && mock.returnCount == 0 && mock.linkPressCount == 0, "must not write, submit or open")
+        try expect(mock.restoreCount == 1, "original chat must be restored once")
+    }
+}
 
 runTest("flowEngineChatSwitchFailureZeroSend") {
     let mock = MockWeComBackend()
@@ -704,6 +902,267 @@ runTest("flowEngineRestoreCalledOnceAndRespectsUserSwitch") {
     mockUserTookOver.simulateUserSwitchedChatDuringRun = true
     _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mockUserTookOver)
     try expect(mockUserTookOver.restoreCount == 0, "must not override user's chat switch, got \(mockUserTookOver.restoreCount)")
+}
+
+runTest("selectionRouterClassification") {
+    func makeQRImage(_ payloads: [String]) throws -> CGImage {
+        let pad = 40
+        let gap = 50
+        var qrs: [CGImage] = []
+        let ciContext = CIContext()
+        for p in payloads {
+            guard let filter = CIFilter(name: "CIQRCodeGenerator") else {
+                throw AssertionFailure(description: "CIQRCodeGenerator unavailable")
+            }
+            filter.setValue(p.data(using: .utf8), forKey: "inputMessage")
+            filter.setValue("M", forKey: "inputCorrectionLevel")
+            guard let out = filter.outputImage else { throw AssertionFailure(description: "no outputImage") }
+            let scaled = out.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+            guard let cg = ciContext.createCGImage(scaled, from: scaled.extent) else {
+                throw AssertionFailure(description: "createCGImage failed")
+            }
+            qrs.append(cg)
+        }
+
+        let totalW = max(200, pad * 2 + qrs.reduce(0) { $0 + $1.width } + max(0, qrs.count - 1) * gap)
+        let totalH = max(200, pad * 2 + (qrs.map(\.height).max() ?? 100))
+        guard let ctx = CGContext(
+            data: nil,
+            width: totalW,
+            height: totalH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw AssertionFailure(description: "CGContext failed")
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+        ctx.interpolationQuality = .none
+        var curX = pad
+        for cg in qrs {
+            ctx.draw(cg, in: CGRect(x: curX, y: pad, width: cg.width, height: cg.height))
+            curX += cg.width + gap
+        }
+        guard let img = ctx.makeImage() else { throw AssertionFailure(description: "makeImage failed") }
+        return img
+    }
+
+    let allowed: Set<String> = ["open.work.weixin.qq.com"]
+    let loginImg = try makeQRImage(["https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=ROUTE_KEY_1"])
+    try expect(
+        SelectionRouter.classify(cgImage: loginImg, allowedHosts: allowed)
+            == .weComLogin(url: "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=ROUTE_KEY_1", host: "open.work.weixin.qq.com"),
+        "whitelisted QR should route to weComLogin"
+    )
+
+    let unlistedImg = try makeQRImage(["https://other.example.org/login?token=SECRET_999"])
+    let unlistedRoute = SelectionRouter.classify(cgImage: unlistedImg, allowedHosts: allowed)
+    if case .unlistedQR(let url, let host, let redactedURL) = unlistedRoute {
+        try expect(url == "https://other.example.org/login?token=SECRET_999", "unlistedQR should keep raw URL for 1-click trust")
+        try expect(host == "other.example.org", "host mismatch: \(host)")
+        try expect(!redactedURL.contains("SECRET_999"), "unlistedQR must redact token: \(redactedURL)")
+    } else {
+        throw AssertionFailure(description: "unlisted HTTPS QR should route to unlistedQR, got \(unlistedRoute)")
+    }
+
+    let rootOnlyImg = try makeQRImage(["https://other.example.org/"])
+    try expect(
+        SelectionRouter.classify(cgImage: rootOnlyImg, allowedHosts: allowed) == .normalImage,
+        "root-only HTTPS URL should route to normalImage"
+    )
+
+    let multiImg = try makeQRImage([
+        "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=ONE",
+        "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=TWO"
+    ])
+    try expect(
+        SelectionRouter.classify(cgImage: multiImg, allowedHosts: allowed) == .multipleQRCodes(count: 2),
+        "2 QR codes should route to multipleQRCodes(2)"
+    )
+
+    let blankImg = try makeQRImage([])
+    try expect(
+        SelectionRouter.classify(cgImage: blankImg, allowedHosts: allowed) == .normalImage,
+        "plain image without QR should route to normalImage"
+    )
+}
+
+runTest("selectionRouterCropImageCoordinateFlip") {
+    let width = 200
+    let height = 100
+    guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: srgb,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw AssertionFailure(description: "CGContext failed")
+    }
+    // CGContext origin is bottom-left: y=50..100 is visual top, y=0..50 is visual bottom
+    ctx.setFillColor(red: 0, green: 0, blue: 1, alpha: 1) // visual bottom-right blue
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1) // visual top-left red
+    ctx.fill(CGRect(x: 0, y: 50, width: 100, height: 50))
+
+    guard let fullImage = ctx.makeImage() else { throw AssertionFailure(description: "makeImage failed") }
+
+    // 2x Retina view (100x50 pt): AppKit bottom-left rect (0, 25, 50, 25) is visual top-left
+    guard let cropped = SelectionRouter.cropImage(
+        fullImage,
+        selectionInView: CGRect(x: 0, y: 25, width: 50, height: 25),
+        viewSize: CGSize(width: 100, height: 50)
+    ) else {
+        throw AssertionFailure(description: "cropImage returned nil")
+    }
+    try expect(cropped.width == 100 && cropped.height == 50, "expected 100x50 crop, got \(cropped.width)x\(cropped.height)")
+
+    guard let data = cropped.dataProvider?.data, let ptr = CFDataGetBytePtr(data) else {
+        throw AssertionFailure(description: "Failed to read cropped pixel bytes")
+    }
+    let r = ptr[0]
+    let g = ptr[1]
+    let b = ptr[2]
+    try expect(r > 200 && g < 30 && b < 30, "expected pure red top-left pixel, got R=\(r) G=\(g) B=\(b)")
+}
+
+runTest("textRecognizerSyntheticImage") {
+    let width = 600
+    let height = 160
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw AssertionFailure(description: "CGContext failed")
+    }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 42, nil)
+    let attrStr = CFAttributedStringCreate(
+        kCFAllocatorDefault,
+        "WeCom Helper 2026" as CFString,
+        [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        ] as CFDictionary
+    )!
+    let line = CTLineCreateWithAttributedString(attrStr)
+    ctx.textMatrix = .identity
+    ctx.textPosition = CGPoint(x: 40, y: 60)
+    CTLineDraw(line, ctx)
+
+    guard let textImage = ctx.makeImage() else { throw AssertionFailure(description: "makeImage failed") }
+    let recognized = try TextRecognizer.recognizeText(from: textImage)
+    try expect(recognized.contains("WeCom") && recognized.contains("2026"), "unexpected OCR output: \(recognized)")
+}
+
+runTest("trafficLightLogicInterceptionBoundaries") {
+    let winFrame = CGRect(x: 454, y: 151, width: 1060, height: 640)
+    let closeFrame = CGRect(x: 460, y: 156, width: 12, height: 14)
+    let minFrame = CGRect(x: 478, y: 156, width: 12, height: 14)
+
+    try expect(
+        TrafficLightLogic.shouldInterceptClick(
+            clickPoint: CGPoint(x: 466, y: 163),
+            windowTitle: "企业微信",
+            isMinimized: false,
+            childCount: 4,
+            windowFrame: winFrame,
+            closeButtonFrame: closeFrame,
+            minimizeButtonFrame: minFrame,
+            optionKeyHeld: false
+        ),
+        "red close button on main window should be intercepted"
+    )
+    try expect(
+        TrafficLightLogic.shouldInterceptClick(
+            clickPoint: CGPoint(x: 484, y: 163),
+            windowTitle: "企业微信",
+            isMinimized: false,
+            childCount: 4,
+            windowFrame: winFrame,
+            closeButtonFrame: closeFrame,
+            minimizeButtonFrame: minFrame,
+            optionKeyHeld: false
+        ),
+        "yellow minimize button on main window should be intercepted"
+    )
+    try expect(
+        !TrafficLightLogic.shouldInterceptClick(
+            clickPoint: CGPoint(x: 502, y: 163),
+            windowTitle: "企业微信",
+            isMinimized: false,
+            childCount: 4,
+            windowFrame: winFrame,
+            closeButtonFrame: closeFrame,
+            minimizeButtonFrame: minFrame,
+            optionKeyHeld: false
+        ),
+        "green zoom button must not be intercepted"
+    )
+    try expect(
+        !TrafficLightLogic.shouldInterceptClick(
+            clickPoint: CGPoint(x: 700, y: 400),
+            windowTitle: "企业微信",
+            isMinimized: false,
+            childCount: 4,
+            windowFrame: winFrame,
+            closeButtonFrame: closeFrame,
+            minimizeButtonFrame: minFrame,
+            optionKeyHeld: false
+        ),
+        "click elsewhere in main window must not be intercepted"
+    )
+    try expect(
+        !TrafficLightLogic.shouldInterceptClick(
+            clickPoint: CGPoint(x: 466, y: 163),
+            windowTitle: "扫码认证",
+            isMinimized: false,
+            childCount: 4,
+            windowFrame: winFrame,
+            closeButtonFrame: closeFrame,
+            minimizeButtonFrame: minFrame,
+            optionKeyHeld: false
+        ),
+        "sub-window close button must not be intercepted"
+    )
+    try expect(
+        !TrafficLightLogic.shouldInterceptClick(
+            clickPoint: CGPoint(x: 466, y: 163),
+            windowTitle: "企业微信",
+            isMinimized: false,
+            childCount: 2,
+            windowFrame: winFrame,
+            closeButtonFrame: closeFrame,
+            minimizeButtonFrame: minFrame,
+            optionKeyHeld: false
+        ),
+        "window with childCount <= 3 must not be intercepted"
+    )
+    try expect(
+        !TrafficLightLogic.shouldInterceptClick(
+            clickPoint: CGPoint(x: 466, y: 163),
+            windowTitle: "企业微信",
+            isMinimized: false,
+            childCount: 4,
+            windowFrame: winFrame,
+            closeButtonFrame: closeFrame,
+            minimizeButtonFrame: minFrame,
+            optionKeyHeld: true
+        ),
+        "Option-click escape hatch must not be intercepted"
+    )
 }
 
 print("Summary: \(passed) passed, \(failed) failed")
