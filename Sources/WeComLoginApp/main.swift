@@ -14,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsController: SettingsWindowController?
     private var overlayController: SelectionOverlayController?
     private var isRunning = false
-    private var statusText = "状态：已就绪"
+    private var statusText = "状态：已就绪，随时待命"
     private var resetIconWorkItem: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -105,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         customChatItem.target = self
         chatMenu.addItem(customChatItem)
 
-        let chatRoot = NSMenuItem(title: "中转会话（\(prefs.targetChat)）", action: nil, keyEquivalent: "")
+        let chatRoot = NSMenuItem(title: "传话会话（\(prefs.targetChat)）", action: nil, keyEquivalent: "")
         chatRoot.submenu = chatMenu
         menu.addItem(chatRoot)
 
@@ -115,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let axTrusted = AXHelper.isAccessibilityTrusted()
         if axTrusted && screenCapGranted {
-            let readyItem = NSMenuItem(title: "权限状态：已全部就绪", action: nil, keyEquivalent: "")
+            let readyItem = NSMenuItem(title: "通行证：权限已全部就绪", action: nil, keyEquivalent: "")
             readyItem.isEnabled = false
             menu.addItem(readyItem)
         } else {

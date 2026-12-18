@@ -359,7 +359,7 @@ private struct GeneralSettingsTab: View {
                     IconBadge(symbol: "keyboard", color: .blue)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("框选快捷键")
-                        Text("按这个键框屏幕：框到登录码直接登，框到别的内容弹出贴图/识字工具条")
+                        Text("按一下就能框屏幕：框到登录码秒速帮你登，框到别的弹出贴图/识字工具条，摸鱼办公两不误")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -388,7 +388,7 @@ private struct GeneralSettingsTab: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("框到登录码直接自动登录")
-                        Text("开启后无需再点一次按钮；关闭会先弹出工具条让你选")
+                        Text("开了就不墨迹，松手直接开登；关了会先弹工具条问你一句")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -400,7 +400,7 @@ private struct GeneralSettingsTab: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("开机自动启动")
-                        Text("电脑重启后自动在顶部菜单栏待命")
+                        Text("电脑一开机就乖乖去菜单栏蹲点，省得你每次手动叫它")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -426,7 +426,7 @@ private struct GeneralSettingsTab: View {
                             Text(chat).tag(chat)
                         }
                     }
-                    Button("检查能否找到") {
+                    Button("点我找找看") {
                         vm.testLocateChat()
                     }
                 }
@@ -434,14 +434,14 @@ private struct GeneralSettingsTab: View {
                 HStack(spacing: 8) {
                     Text("填其他会话")
                         .frame(width: 72, alignment: .leading)
-                    TextField("", text: $vm.customChatInput, prompt: Text("输入企微里的会话名称，比如 文件传输助手"))
+                    TextField("", text: $vm.customChatInput, prompt: Text("输入企微里的会话名，例如 文件传输助手 或仅本人可见的小助手"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .focused($isCustomChatFocused)
                         .onSubmit {
                             vm.applyCustomChat()
                         }
-                    Button("保存") {
+                    Button("就它了") {
                         vm.applyCustomChat()
                     }
                 }
@@ -452,9 +452,9 @@ private struct GeneralSettingsTab: View {
                         .foregroundStyle(vm.chatStatusIsError ? Color.orange : Color.green)
                 }
             } header: {
-                Text("发给谁中转（中转会话）")
+                Text("找谁当传话筒（中转会话）")
             } footer: {
-                Text("原理：助手会把登录链接悄悄发到这个会话里再打开。请一定选「文件传输助手」等只有你自己能看到的会话，千万别填同事或工作群！")
+                Text("工作方式：助手会把登录链接悄悄发到这个会话里再点开。选会话必须满足两个条件：① 只有你自己看得见（千万别填老板或公司大群，社死概不负责）；② 发进去的链接必须能用「企业微信内置浏览器」打开并认证（如果文件传输助手打不开或跳去外部浏览器，请换公司里仅本人可见的企业小助手会话）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -467,11 +467,11 @@ private struct GeneralSettingsTab: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("自动点「确认登录」")
                         if vm.autoConfirm {
-                            Text("打开企微确认页后自动帮你点确认，全程不用动手")
+                            Text("打开企微确认页自动帮你点头，手机继续安心躺平")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text("已关闭：会帮你打开确认页，由你自己手动点确认")
+                            Text("已关闭：帮你把确认页端到面前，最后一下你自己点")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
@@ -484,7 +484,7 @@ private struct GeneralSettingsTab: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("登录完自动关掉确认窗口")
-                        Text("避免企微留下一堆用完的网页小窗")
+                        Text("用完就顺手关门，别让企微攒出一堆网页小窗")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -496,7 +496,7 @@ private struct GeneralSettingsTab: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("登录完切回刚才聊天的窗口")
-                        Text("不打乱你原来正在看的企微聊天")
+                        Text("深藏功与名，假装刚才什么都没发生过")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -508,7 +508,7 @@ private struct GeneralSettingsTab: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("登录完把企微藏在后台")
-                        Text("保持后台隐身，不挡住你当前干活的窗口")
+                        Text("办完事立刻隐身退场，绝不挡着你当前干活")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -519,14 +519,14 @@ private struct GeneralSettingsTab: View {
                     set: { vm.setInterceptWeComCloseToHide($0) }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("点企微红叉/黄灯时改成隐身（推荐）")
-                        Text("防全屏切屏和闪屏：以后照常点红叉或缩小，企微会直接隐身待命；按住 ⌥ 再点可正常关闭/缩小")
+                        Text("点企微红叉/黄灯时改成隐身（强烈推荐）")
+                        Text("专治全屏切屏和闪屏：以后照常随手点红叉或缩小，企微会秒变隐身待命；真想关闭/缩小按住 ⌥ 再点就行")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
             } header: {
-                Text("后台登录体验")
+                Text("后台隐身术（登录体验）")
             }
         }
         .formStyle(.grouped)
@@ -544,7 +544,7 @@ private struct SecuritySettingsTab: View {
     var body: some View {
         Form {
             Section {
-                Text("不知道公司网址不用手动填！直接按快捷键框一次登录码，点提示条里的「信任此域名并登录」会自动帮你填好。")
+                Text("不知道公司网址？完全不用背！直接按快捷键框一次登录码，点提示条里的「信任此域名并登录」，助手自己就记住了。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -559,7 +559,7 @@ private struct SecuritySettingsTab: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("确认页跳转网址（一般留空）")
                         .font(.subheadline.weight(.medium))
-                    TextField("", text: $vm.trustedConfirmHostsInput, prompt: Text("留空就和上面一致；如果公司登录页会跳到别的子域名，可填 *.example.com"))
+                    TextField("", text: $vm.trustedConfirmHostsInput, prompt: Text("留空就跟上面一样；要是公司登录页会跳去别的子域名，填 *.example.com"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                 }
@@ -570,15 +570,15 @@ private struct SecuritySettingsTab: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                     Spacer()
-                    Button("保存白名单") {
+                    Button("记住了，保存") {
                         vm.saveHosts()
                     }
                     .buttonStyle(.borderedProminent)
                 }
             } header: {
-                Text("允许自动登录的网址（白名单）")
+                Text("放行哪些登录网址（白名单）")
             } footer: {
-                Text("只放行这里填的 HTTPS 网址，防止误扫陌生或钓鱼二维码。多个网址用逗号隔开。")
+                Text("只认这里写着的 HTTPS 网址，遇到野路子或钓鱼二维码一律按普通截图处理。多个网址用逗号隔开。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -588,7 +588,7 @@ private struct SecuritySettingsTab: View {
                     symbol: "hand.raised.fill",
                     color: .blue,
                     title: "辅助功能权限",
-                    subtitle: "必需：用来帮你在后台操作企业微信完成确认",
+                    subtitle: "必需：不给它这把钥匙，它就进不了后台帮你点企微确认",
                     granted: vm.isAccessibilityTrusted,
                     action: { vm.requestAccessibility() }
                 )
@@ -602,18 +602,18 @@ private struct SecuritySettingsTab: View {
                     action: { vm.requestScreenRecording() }
                 )
             } header: {
-                Text("系统权限（首次使用需要开启）")
+                Text("给助手发通行证（系统权限）")
             }
 
             Section {
                 HStack(spacing: 10) {
                     IconBadge(symbol: "lock.shield.fill", color: .green)
-                    Text("所有识别都在你电脑本地完成，绝不上传云端，不保存截图和登录密码，也不改动你的剪贴板。")
+                    Text("全过程都在你这台 Mac 本地偷偷干完，绝不往外发数据，不存截图、不记登录密码，也不碰你的剪贴板。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("隐私承诺")
+                Text("隐私底线")
             }
         }
         .formStyle(.grouped)
