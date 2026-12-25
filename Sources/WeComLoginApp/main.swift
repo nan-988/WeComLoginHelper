@@ -14,10 +14,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsController: SettingsWindowController?
     private var overlayController: SelectionOverlayController?
     private var isRunning = false
+    private var isTestingChat = false
+    private var isBusy: Bool { isRunning || isTestingChat }
     private var statusText = "状态：已就绪，随时待命"
     private var resetIconWorkItem: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AXHelper.setDefaultMessagingTimeout(1.0)
         Notifier.shared.requestAuthorization()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -69,17 +72,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
 
-        let smartTitle = isRunning ? "正在后台处理…" : "框选截图 / 扫码登录（\(prefs.hotKey.displayString)）"
+        let smartTitle: String
+        if isRunning {
+            smartTitle = "正在后台处理…"
+        } else if isTestingChat {
+            smartTitle = "正在查找会话…"
+        } else {
+            smartTitle = "框选截图 / 扫码登录（\(prefs.hotKey.displayString)）"
+        }
         let smartItem = NSMenuItem(title: smartTitle, action: #selector(onSelectSmartCapture), keyEquivalent: "")
         smartItem.target = self
-        smartItem.isEnabled = !isRunning && overlayController == nil
+        smartItem.isEnabled = !isBusy && overlayController == nil
         menu.addItem(smartItem)
 
         let screenCapGranted = ScreenCaptureService.hasScreenRecordingPermission()
         if !screenCapGranted {
             let legacyItem = NSMenuItem(title: "备用：仅扫码登录（免录屏权限）", action: #selector(onSelectLegacyLogin), keyEquivalent: "")
             legacyItem.target = self
-            legacyItem.isEnabled = !isRunning && overlayController == nil
+            legacyItem.isEnabled = !isBusy && overlayController == nil
             menu.addItem(legacyItem)
         }
 
@@ -151,6 +161,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let menu = self.statusItem.menu {
                     self.rebuildMenu(menu)
                 }
+            },
+            tryBeginWeComLocate: { [weak self] in
+                guard let self, !self.isBusy else { return false }
+                self.isTestingChat = true
+                return true
+            },
+            endWeComLocate: { [weak self] in
+                self?.isTestingChat = false
             }
         )
         settingsController = controller
@@ -206,7 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Unified Smart Capture (Route B)
 
     private func triggerSmartCapture() {
-        guard !isRunning, overlayController == nil else { return }
+        guard !isBusy, overlayController == nil else { return }
 
         guard ScreenCaptureService.hasScreenRecordingPermission() else {
             ScreenCaptureService.requestScreenRecordingPermission()
@@ -214,7 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             flashIcon("exclamationmark.triangle")
             Notifier.shared.notify(
                 title: "需要屏幕录制权限",
-                body: "请在系统设置 → 隐私与安全性 → 屏幕录制中勾选「企微登录助手」，或使用菜单栏「兼容模式：系统框选企微登录」。"
+                body: "请在系统设置 → 隐私与安全性 → 屏幕录制中勾选「企微登录助手」，或使用菜单栏「备用：仅扫码登录（免录屏权限）」。"
             )
             return
         }
@@ -296,6 +314,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startBackgroundWeComLogin(url: String, previousFrontApp: NSRunningApplication?) {
+        guard !isBusy else {
+            statusText = "状态：当前正在处理企微操作，请稍后再试"
+            flashIcon("exclamationmark.triangle")
+            Notifier.shared.notify(
+                title: "暂无法启动登录",
+                body: "当前正在处理企微操作，请稍后再试。"
+            )
+            return
+        }
         guard AXHelper.isAccessibilityTrusted() else {
             promptAccessibilityPermission()
             statusText = "状态：缺少辅助功能权限"
@@ -318,7 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Legacy Interactive QR Login (Accessibility-Only Fallback)
 
     private func triggerLegacyQRLogin() {
-        guard !isRunning, overlayController == nil else { return }
+        guard !isBusy, overlayController == nil else { return }
 
         guard AXHelper.isAccessibilityTrusted() else {
             promptAccessibilityPermission()
@@ -384,9 +411,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
             let sec = String(format: "%.1fs", Double(report.confirmElapsedMs) / 1000.0)
             let title = report.confirmed ? "已提交登录确认" : "确认页已打开"
-            let body = report.confirmed
-                ? "已提交「\(report.systemPrompt)」确认（耗时 \(sec)），请在原浏览器查看登录结果。"
-                : "已打开「\(report.systemPrompt)」确认页，请在企业微信窗口中手动确认。"
+            let body: String
+            if let notice = report.takeoverNotice {
+                body = notice
+            } else {
+                body = report.confirmed
+                    ? "已提交「\(report.systemPrompt)」确认（耗时 \(sec)），请在原浏览器查看登录结果。"
+                    : "已打开「\(report.systemPrompt)」确认页，请在企业微信窗口中手动确认。"
+            }
             DispatchQueue.main.async {
                 self.isRunning = false
                 self.statusText = "上次：\(report.systemPrompt) (\(sec))"
@@ -422,15 +454,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 let text = try TextRecognizer.recognizeText(from: cgImage)
                 let count = text.count
-                let preview = URLValidator.redactSensitive(String(text.prefix(80)))
                 DispatchQueue.main.async {
                     guard let self else { return }
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setString(text, forType: .string)
-                    self.statusText = "已识别并复制 \(count) 字"
+                    self.statusText = "状态：已识别并复制 \(count) 字"
                     self.flashIcon("checkmark.circle")
-                    Notifier.shared.notify(title: "已识别并复制 \(count) 字", body: preview)
+                    Notifier.shared.notify(
+                        title: "已识别并复制 \(count) 字",
+                        body: "识别结果已写入剪贴板（为保护隐私，通知不显示正文）。"
+                    )
                 }
             } catch {
                 let safeMsg = URLValidator.redactSensitive(error.localizedDescription)

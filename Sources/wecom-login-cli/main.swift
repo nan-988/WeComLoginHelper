@@ -83,19 +83,19 @@ func parseLoginOptions(_ args: ArraySlice<String>) throws -> LoginOptions {
     }
     if !customConfirmHosts.isEmpty {
         options.trustedConfirmHosts = ConfirmPageParser.defaultTrustedHosts.union(customConfirmHosts)
-    } else if !customAllowHosts.isEmpty {
-        options.trustedConfirmHosts = options.allowedQRHosts
     }
     return options
 }
 
 func printFocusDiff(_ diff: FocusGuardDiff) {
+    let spaceText = diff.spaceChangeCount.map { String($0) } ?? "unobserved"
     print(String(
-        format: "FocusGuard: clean=%@ focusChanged=%@ mouseMoved=%.1fpt pasteboardChanged=%@",
+        format: "FocusGuard: clean=%@ focusChanged=%@ mouseMoved=%.1fpt pasteboardChanged=%@ spaceChanges=%@",
         diff.isClean ? "true" : "false",
         diff.focusChanged ? "true" : "false",
         diff.mouseMovedDistance,
-        diff.pasteboardChanged ? "true" : "false"
+        diff.pasteboardChanged ? "true" : "false",
+        spaceText
     ))
 }
 
@@ -109,6 +109,8 @@ guard args.count >= 2 else {
     printUsage()
     exit(1)
 }
+
+AXHelper.setDefaultMessagingTimeout(1.0)
 
 switch args[1] {
 case "status":

@@ -29,18 +29,11 @@ public enum SelectionRouter {
             return .weComLogin(url: payload, host: validation.host ?? "")
         }
 
-        if let comp = URLComponents(string: payload),
-           comp.scheme?.lowercased() == "https",
-           comp.user == nil,
-           comp.password == nil,
-           (comp.port == nil || comp.port == 443),
-           let host = comp.host,
-           !host.isEmpty,
-           !comp.path.isEmpty,
-           comp.path != "/" {
+        if let candidateHost = URLValidator.candidateLoginHost(for: payload),
+           !URLValidator.hostMatches(candidateHost, allowedPatterns: allowedHosts) {
             return .unlistedQR(
                 url: payload,
-                host: host.lowercased(),
+                host: candidateHost,
                 redactedURL: URLValidator.redactSensitive(payload)
             )
         }

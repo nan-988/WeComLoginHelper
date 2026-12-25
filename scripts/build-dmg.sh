@@ -2,14 +2,26 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT_DIR/scripts/version.env"
 APP_NAME="${APP_NAME:-企微登录助手}"
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-$DEFAULT_VERSION}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_PATH="$DIST_DIR/$APP_NAME.app"
 DMG_PATH="$DIST_DIR/$APP_NAME-$VERSION.dmg"
 
 if [[ "${1:-}" != "--skip-build" ]] || [[ ! -d "$APP_PATH" ]]; then
-    "$ROOT_DIR/scripts/build-app.sh"
+    APP_NAME="$APP_NAME" VERSION="$VERSION" "$ROOT_DIR/scripts/build-app.sh"
+else
+    PLIST_PATH="$APP_PATH/Contents/Info.plist"
+    if [[ ! -f "$PLIST_PATH" ]]; then
+        echo "Error: Missing Info.plist at $PLIST_PATH; cannot verify version for --skip-build." >&2
+        exit 1
+    fi
+    APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST_PATH" 2>/dev/null || true)"
+    if [[ "$APP_VERSION" != "$VERSION" ]]; then
+        echo "Error: Version mismatch for --skip-build: $APP_PATH has CFBundleShortVersionString='${APP_VERSION:-<missing>}', expected '$VERSION'." >&2
+        exit 1
+    fi
 fi
 
 STAGING_DIR="$(mktemp -d)"

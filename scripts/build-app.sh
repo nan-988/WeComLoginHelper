@@ -2,11 +2,18 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT_DIR/scripts/version.env"
 APP_NAME="${APP_NAME:-企微登录助手}"
 BUNDLE_ID="${BUNDLE_ID:-com.local.WeComLoginHelper}"
-VERSION="${VERSION:-1.1.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-2}"
+VERSION="${VERSION:-$DEFAULT_VERSION}"
+BUILD_NUMBER="${BUILD_NUMBER:-$DEFAULT_BUILD_NUMBER}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-WeComLoginHelper Local}"
+
+has_codesign_identity() {
+    local needle="$1"
+    local identities="$2"
+    [[ -n "$needle" ]] && [[ "$identities" == *"\"$needle\""* || "$identities" == *" $needle "* ]]
+}
 DIST_DIR="$ROOT_DIR/dist"
 APP_PATH="$DIST_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_PATH/Contents"
@@ -14,7 +21,15 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 
 echo "==> Building release binary (WeComLoginApp)..."
 cd "$ROOT_DIR"
-swift build -c release --product WeComLoginApp
+if build_output=$(swift build -c release --product WeComLoginApp 2>&1); then
+    print -r -- "$build_output"
+else
+    build_status=$?
+    print -ru2 -- "$build_output"
+    [[ "$build_output" == *"Could not initialize build system"*"Unknown error parsing property list"* ]] || exit "$build_status"
+    echo "==> Swift Build could not parse a property list. Retrying with SwiftPM's native build system."
+    swift build --build-system native -c release --product WeComLoginApp
+fi
 
 BIN_PATH="$ROOT_DIR/.build/release/WeComLoginApp"
 if [[ ! -x "$BIN_PATH" ]]; then
@@ -62,13 +77,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
-if security find-identity -v -p codesigning | grep -q "$SIGN_IDENTITY"; then
+VALID_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+if has_codesign_identity "$SIGN_IDENTITY" "$VALID_IDENTITIES"; then
     echo "==> Signing $APP_PATH with persistent local certificate ($SIGN_IDENTITY)..."
-    codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_PATH"
+    codesign --force --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_PATH"
 else
     echo "==> Notice: Trusted certificate '$SIGN_IDENTITY' not found; falling back to ad-hoc signing."
     echo "    Run ./scripts/setup-signing-cert.sh once so TCC Accessibility survives rebuilds."
-    codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_PATH"
+    codesign --force --sign - --identifier "$BUNDLE_ID" "$APP_PATH"
 fi
 
 codesign --verify --deep --strict "$APP_PATH"

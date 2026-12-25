@@ -15,6 +15,14 @@ public enum AXHelper {
         CGPreflightPostEventAccess()
     }
 
+    public static func setDefaultMessagingTimeout(_ seconds: Float) {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), seconds)
+    }
+
+    public static func setMessagingTimeout(_ seconds: Float, on element: AXUIElement) {
+        AXUIElementSetMessagingTimeout(element, seconds)
+    }
+
     public static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
         var value: AnyObject?
         return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
@@ -46,6 +54,14 @@ public enum AXHelper {
         (attribute(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
     }
 
+    public static func childCount(of element: AXUIElement) -> Int {
+        var count: CFIndex = 0
+        if AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count) == .success {
+            return max(0, Int(count))
+        }
+        return children(of: element).count
+    }
+
     public static func actions(of element: AXUIElement) -> [String] {
         var names: CFArray?
         guard AXUIElementCopyActionNames(element, &names) == .success,
@@ -56,17 +72,30 @@ public enum AXHelper {
     }
 
     public static func frame(of element: AXUIElement) -> CGRect? {
+        frame(position: attribute(element, kAXPositionAttribute), size: attribute(element, kAXSizeAttribute))
+    }
+
+    private static func frame(position: AnyObject?, size rawSize: AnyObject?) -> CGRect? {
         var pos = CGPoint.zero
         var size = CGSize.zero
-        guard let pVal = attribute(element, kAXPositionAttribute),
+        guard let pVal = position,
               CFGetTypeID(pVal) == AXValueGetTypeID(),
               AXValueGetValue(pVal as! AXValue, .cgPoint, &pos),
-              let sVal = attribute(element, kAXSizeAttribute),
+              let sVal = rawSize,
               CFGetTypeID(sVal) == AXValueGetTypeID(),
               AXValueGetValue(sVal as! AXValue, .cgSize, &size) else {
             return nil
         }
         return CGRect(origin: pos, size: size)
+    }
+
+    static func framedAttribute(_ element: AXUIElement, role: String, attribute: String) -> (CGRect, AnyObject)? {
+        let names = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, attribute] as CFArray
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names, [], &raw) == .success,
+              let values = raw as? [AnyObject], values.count == 4, values[0] as? String == role,
+              let rect = frame(position: values[1], size: values[2]) else { return nil }
+        return (rect, values[3])
     }
 
     @discardableResult
@@ -91,27 +120,50 @@ public enum AXHelper {
         maxNodes: Int = 5000,
         visit: (AXUIElement) -> AXWalkAction
     ) {
-        var visited = 0
-        var shouldStop = false
+        var path: [Int]?
+        _ = findControl(root, maxDepth: maxDepth, maxNodes: maxNodes, path: &path, children: children(of:), visit: visit)
+    }
 
-        func recurse(_ el: AXUIElement, _ depth: Int) {
-            guard !shouldStop, depth <= maxDepth, visited < maxNodes else { return }
+    // Only cache indexes. Follow the live tree and recheck every ancestor before trusting a hit.
+    package static func findControl<Element>(
+        _ root: Element, maxDepth: Int, maxNodes: Int, path: inout [Int]?,
+        children: (Element) -> [Element], visit: (Element) -> AXWalkAction
+    ) -> Element? {
+        if let hint = path, hint.count <= maxDepth, hint.count < maxNodes {
+            var current = root
+            var valid = true
+            for index in hint {
+                guard visit(current) == .descend else { valid = false; break }
+                let nodes = children(current)
+                guard nodes.indices.contains(index) else { valid = false; break }
+                current = nodes[index]
+            }
+            if valid && visit(current) == .stop { return current }
+        }
+        path = nil
+        var visited = 0
+        var indexes: [Int] = []
+        func recurse(_ el: Element) -> Element? {
+            guard visited < maxNodes else { return nil }
             visited += 1
             switch visit(el) {
             case .stop:
-                shouldStop = true
-                return
+                path = indexes
+                return el
             case .skipChildren:
-                return
+                return nil
             case .descend:
-                for child in children(of: el) {
-                    if shouldStop || visited >= maxNodes { break }
-                    recurse(child, depth + 1)
+                guard indexes.count < maxDepth else { return nil }
+                for (index, child) in children(el).enumerated() {
+                    if visited >= maxNodes { break }
+                    indexes.append(index)
+                    if let found = recurse(child) { return found }
+                    indexes.removeLast()
                 }
+                return nil
             }
         }
-
-        recurse(root, 0)
+        return recurse(root)
     }
 
     // Batch each row node into one cross-process request. Some clients only support individual reads.
@@ -145,6 +197,55 @@ public enum AXHelper {
                 }
             } else {
                 if stringAttribute(el, kAXRoleAttribute) == role { visit(el, stringAttribute(el, name)) }
+                children = AXHelper.children(of: el)
+            }
+            guard depth < maxDepth else { return }
+            for child in children {
+                if remaining == 0 { break }
+                scan(child, depth: depth + 1)
+            }
+        }
+        scan(root, depth: 0)
+    }
+
+    // Batch each web-area node into one cross-process request to avoid 2-3x IPC per node during confirm scans.
+    package static func walkWebContent(_ root: AXUIElement, maxDepth: Int, maxNodes: Int,
+                                       visit: (AXUIElement, String, String, String) -> Void) {
+        let names = [kAXRoleAttribute, kAXChildrenAttribute, kAXValueAttribute, kAXTitleAttribute] as CFArray
+        var remaining = maxNodes
+        func extractString(_ raw: AnyObject) -> String {
+            if let str = raw as? String { return str }
+            if let url = raw as? URL { return url.absoluteString }
+            if let num = raw as? NSNumber { return num.stringValue }
+            return ""
+        }
+        func scan(_ el: AXUIElement, depth: Int) {
+            guard remaining > 0 else { return }
+            remaining -= 1
+            var raw: CFArray?
+            let children: [AXUIElement]
+            if AXUIElementCopyMultipleAttributeValues(el, names, [], &raw) == .success,
+               let values = raw as? [AnyObject], values.count == 4, let kind = values[0] as? String {
+                let valueStr = extractString(values[2])
+                let titleStr = extractString(values[3])
+                visit(el, kind, valueStr, titleStr)
+                if let list = values[1] as? [AXUIElement] {
+                    children = list
+                } else {
+                    var error = AXError.success
+                    if CFGetTypeID(values[1]) == AXValueGetTypeID(),
+                       AXValueGetValue(values[1] as! AXValue, .axError, &error),
+                       error == .attributeUnsupported || error == .noValue {
+                        children = []
+                    } else {
+                        children = AXHelper.children(of: el)
+                    }
+                }
+            } else {
+                let kind = stringAttribute(el, kAXRoleAttribute)
+                let valueStr = stringAttribute(el, kAXValueAttribute)
+                let titleStr = stringAttribute(el, kAXTitleAttribute)
+                visit(el, kind, valueStr, titleStr)
                 children = AXHelper.children(of: el)
             }
             guard depth < maxDepth else { return }

@@ -113,11 +113,14 @@ public final class AppPreferences {
 
     public var allowedHostsText: String {
         get { UserDefaults.standard.string(forKey: Key.allowedHostsText) ?? "open.work.weixin.qq.com" }
-        set { UserDefaults.standard.set(newValue, forKey: Key.allowedHostsText) }
+        set {
+            _ = resolveConfirmHostsText(freezeIfUnset: true)
+            UserDefaults.standard.set(newValue, forKey: Key.allowedHostsText)
+        }
     }
 
     public var trustedConfirmHostsText: String {
-        get { UserDefaults.standard.string(forKey: Key.trustedConfirmHostsText) ?? "" }
+        get { resolveConfirmHostsText() }
         set { UserDefaults.standard.set(newValue, forKey: Key.trustedConfirmHostsText) }
     }
 
@@ -136,25 +139,30 @@ public final class AppPreferences {
 
     public var effectiveTrustedConfirmHosts: Set<String> {
         let custom = customConfirmHostsSet
-        return custom.isEmpty ? allowedHostsSet : custom
+        return custom.isEmpty ? ConfirmPageParser.defaultTrustedHosts : custom
     }
 
     public func addAllowedHost(_ host: String) {
         let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalized.isEmpty else { return }
+        guard URLValidator.isValidExactHost(normalized) else { return }
 
         if !allowedHostsSet.contains(normalized) {
             var updated = allowedHostsSet
             updated.insert(normalized)
             allowedHostsText = updated.sorted().joined(separator: ", ")
         }
+    }
 
-        if isUsingCustomConfirmHosts,
-           !URLValidator.hostMatches(normalized, allowedPatterns: customConfirmHostsSet) {
-            var updatedConfirm = customConfirmHostsSet
-            updatedConfirm.insert(normalized)
-            trustedConfirmHostsText = updatedConfirm.sorted().joined(separator: ", ")
+    private func resolveConfirmHostsText(freezeIfUnset: Bool = false) -> String {
+        if UserDefaults.standard.object(forKey: Key.trustedConfirmHostsText) != nil {
+            return UserDefaults.standard.string(forKey: Key.trustedConfirmHostsText) ?? ""
         }
+        let snapshot = UserDefaults.standard.string(forKey: Key.allowedHostsText)
+            .map { parseHosts($0).sorted().joined(separator: ", ") } ?? ""
+        if freezeIfUnset {
+            UserDefaults.standard.set(snapshot, forKey: Key.trustedConfirmHostsText)
+        }
+        return snapshot
     }
 
     private func parseHosts(_ text: String) -> Set<String> {

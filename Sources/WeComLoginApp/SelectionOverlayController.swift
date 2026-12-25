@@ -562,11 +562,11 @@ private final class SelectionOverlayView: NSView {
             dot.heightAnchor.constraint(equalToConstant: 8)
         ])
 
-        let label = NSTextField(labelWithString: "检测到新域名：\(host)")
+        let label = NSTextField(labelWithString: "新登录域名：\(host)（不自动加入确认页）")
         label.font = .systemFont(ofSize: 12, weight: .medium)
         label.textColor = .labelColor
 
-        let trustBtn = NSButton(title: "信任此域名并登录", target: self, action: #selector(onTapTrustHostAndLogin))
+        let trustBtn = NSButton(title: "加入扫码白名单并登录", target: self, action: #selector(onTapTrustHostAndLogin))
         trustBtn.bezelStyle = .rounded
         trustBtn.bezelColor = .controlAccentColor
         trustBtn.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -609,8 +609,11 @@ private final class SelectionOverlayView: NSView {
     }
 
     @objc private func onTapTrustHostAndLogin() {
-        if case .unlistedQR(let url, let host, _) = currentRoute {
-            onAction(.trustHostAndLogin(url: url, host: host))
+        if case .unlistedQR(let url, let host, _) = currentRoute,
+           let candidateHost = URLValidator.candidateLoginHost(for: url),
+           candidateHost == host.lowercased(),
+           !URLValidator.hostMatches(candidateHost, allowedPatterns: allowedHosts) {
+            onAction(.trustHostAndLogin(url: url, host: candidateHost))
         }
     }
 

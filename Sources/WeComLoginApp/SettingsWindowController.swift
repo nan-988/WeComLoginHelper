@@ -16,6 +16,8 @@ private final class SettingsViewModel: ObservableObject {
     private let prefs: AppPreferences
     private let hotKeyManager: HotKeyManager
     private let onSettingsChanged: () -> Void
+    private let tryBeginWeComLocate: () -> Bool
+    private let endWeComLocate: () -> Void
     private var keyMonitor: Any?
 
     @Published var selectedTab: SettingsTab = .general
@@ -24,6 +26,7 @@ private final class SettingsViewModel: ObservableObject {
     @Published var chatOptions: [String] = []
     @Published var selectedChat: String = ""
     @Published var customChatInput: String = ""
+    @Published var isTestingChat: Bool = false
     @Published var chatStatusMessage: String = ""
     @Published var chatStatusIsError: Bool = false
 
@@ -51,11 +54,15 @@ private final class SettingsViewModel: ObservableObject {
     init(
         prefs: AppPreferences,
         hotKeyManager: HotKeyManager,
-        onSettingsChanged: @escaping () -> Void
+        onSettingsChanged: @escaping () -> Void,
+        tryBeginWeComLocate: @escaping () -> Bool,
+        endWeComLocate: @escaping () -> Void
     ) {
         self.prefs = prefs
         self.hotKeyManager = hotKeyManager
         self.onSettingsChanged = onSettingsChanged
+        self.tryBeginWeComLocate = tryBeginWeComLocate
+        self.endWeComLocate = endWeComLocate
         refreshFromPreferences()
     }
 
@@ -116,14 +123,24 @@ private final class SettingsViewModel: ObservableObject {
     }
 
     func testLocateChat() {
+        guard !isTestingChat else { return }
+        guard tryBeginWeComLocate() else {
+            chatStatusMessage = "⚠️ 当前正在后台处理登录，请稍后再试"
+            chatStatusIsError = true
+            return
+        }
         let raw = customChatInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = raw.isEmpty ? prefs.targetChat : raw
+        isTestingChat = true
         chatStatusMessage = "正在企微里找「\(target)」…"
         chatStatusIsError = false
 
+        let releaseLocate = self.endWeComLocate
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let msg = WeComDriver.testLocateChat(named: target)
             DispatchQueue.main.async {
+                self?.isTestingChat = false
+                releaseLocate()
                 guard let self else { return }
                 self.chatStatusMessage = msg
                 self.chatStatusIsError = msg.contains("⚠️")
@@ -267,18 +284,23 @@ private final class SettingsViewModel: ObservableObject {
     // MARK: - Hosts & Permissions
 
     func saveHosts() {
-        prefs.allowedHostsText = allowedHostsInput
-        prefs.trustedConfirmHostsText = trustedConfirmHostsInput
-        let qrHosts = prefs.allowedHostsSet.sorted().joined(separator: ", ")
-        let confirmHosts = prefs.effectiveTrustedConfirmHosts.sorted().joined(separator: ", ")
-        hostsStatusMessage = "已保存｜扫码: \(qrHosts)｜确认页: \(confirmHosts)"
+        prefs.allowedHostsText = allowedHostsInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        prefs.trustedConfirmHostsText = trustedConfirmHostsInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        allowedHostsInput = prefs.allowedHostsText
+        trustedConfirmHostsInput = prefs.trustedConfirmHostsText
+        updateHostsSummary(prefix: "已保存")
         onSettingsChanged()
     }
 
     private func updateDefaultHostsSummary() {
+        updateHostsSummary(prefix: "当前生效")
+    }
+
+    private func updateHostsSummary(prefix: String) {
         let qrHosts = prefs.allowedHostsSet.sorted().joined(separator: ", ")
         let confirmHosts = prefs.effectiveTrustedConfirmHosts.sorted().joined(separator: ", ")
-        hostsStatusMessage = "当前生效｜扫码: \(qrHosts)｜确认页: \(confirmHosts)"
+        let suffix = prefs.isUsingCustomConfirmHosts ? "" : "（默认）"
+        hostsStatusMessage = "\(prefix)｜扫码: \(qrHosts)｜确认页\(suffix): \(confirmHosts)"
     }
 
     func requestAccessibility() {
@@ -426,9 +448,10 @@ private struct GeneralSettingsTab: View {
                             Text(chat).tag(chat)
                         }
                     }
-                    Button("点我找找看") {
+                    Button(vm.isTestingChat ? "查找中…" : "点我找找看") {
                         vm.testLocateChat()
                     }
+                    .disabled(vm.isTestingChat)
                 }
 
                 HStack(spacing: 8) {
@@ -496,7 +519,7 @@ private struct GeneralSettingsTab: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("登录完切回刚才聊天的窗口")
-                        Text("深藏功与名，假装刚才什么都没发生过")
+                        Text("仍停留在中转会话时，尝试切回原会话")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -508,7 +531,7 @@ private struct GeneralSettingsTab: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("登录完把企微藏在后台")
-                        Text("办完事立刻隐身退场，绝不挡着你当前干活")
+                        Text("登录后尝试隐藏企微所有窗口，即使企微正在前台使用。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -519,8 +542,8 @@ private struct GeneralSettingsTab: View {
                     set: { vm.setInterceptWeComCloseToHide($0) }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("点企微红叉/黄灯时改成隐身（强烈推荐）")
-                        Text("专治全屏切屏和闪屏：以后照常随手点红叉或缩小，企微会秒变隐身待命；真想关闭/缩小按住 ⌥ 再点就行")
+                        Text("点企微红叉/黄灯时尝试隐藏")
+                        Text("点主窗口红黄灯会尝试隐藏整个企微。按住 ⌥ 点击可照常关闭或最小化。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -544,7 +567,7 @@ private struct SecuritySettingsTab: View {
     var body: some View {
         Form {
             Section {
-                Text("不知道公司网址？完全不用背！直接按快捷键框一次登录码，点提示条里的「信任此域名并登录」，助手自己就记住了。")
+                Text("框选合法登录码后点「加入扫码白名单并登录」即可记住，新扫码域名不自动授予确认权限。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -557,9 +580,9 @@ private struct SecuritySettingsTab: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("确认页跳转网址（一般留空）")
+                    Text("确认页信任域名")
                         .font(.subheadline.weight(.medium))
-                    TextField("", text: $vm.trustedConfirmHostsInput, prompt: Text("留空就跟上面一样；要是公司登录页会跳去别的子域名，填 *.example.com"))
+                    TextField("", text: $vm.trustedConfirmHostsInput, prompt: Text("留空仅信任 open.work.weixin.qq.com，自建确认页请显式填写"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                 }
@@ -578,7 +601,7 @@ private struct SecuritySettingsTab: View {
             } header: {
                 Text("放行哪些登录网址（白名单）")
             } footer: {
-                Text("只认这里写着的 HTTPS 网址，遇到野路子或钓鱼二维码一律按普通截图处理。多个网址用逗号隔开。")
+                Text("仅放行已知登录路径与唯一非空参数的 HTTPS 域名，新扫码域名不自动授予确认权限。多个域名用逗号隔开。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -608,7 +631,7 @@ private struct SecuritySettingsTab: View {
             Section {
                 HStack(spacing: 10) {
                     IconBadge(symbol: "lock.shield.fill", color: .green)
-                    Text("全过程都在你这台 Mac 本地偷偷干完，绝不往外发数据，不存截图、不记登录密码，也不碰你的剪贴板。")
+                    Text("全过程都在你这台 Mac 本地完成，绝不往外发数据，不存截图、不记登录密码；后台扫码登录不碰剪贴板（仅在你主动点击复制或识字时写入）。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -672,12 +695,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     init(
         prefs: AppPreferences,
         hotKeyManager: HotKeyManager,
-        onSettingsChanged: @escaping () -> Void
+        onSettingsChanged: @escaping () -> Void,
+        tryBeginWeComLocate: @escaping () -> Bool,
+        endWeComLocate: @escaping () -> Void
     ) {
         let vm = SettingsViewModel(
             prefs: prefs,
             hotKeyManager: hotKeyManager,
-            onSettingsChanged: onSettingsChanged
+            onSettingsChanged: onSettingsChanged,
+            tryBeginWeComLocate: tryBeginWeComLocate,
+            endWeComLocate: endWeComLocate
         )
         self.viewModel = vm
 

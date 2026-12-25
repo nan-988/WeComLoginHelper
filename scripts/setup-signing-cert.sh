@@ -5,6 +5,12 @@ CERT_NAME="${SIGN_IDENTITY:-WeComLoginHelper Local}"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 IMPORT_ONLY=false
 
+has_codesign_identity() {
+    local needle="$1"
+    local identities="$2"
+    [[ -n "$needle" ]] && [[ "$identities" == *"\"$needle\""* || "$identities" == *" $needle "* ]]
+}
+
 if [[ "${1:-}" == "--import-only" ]]; then
     IMPORT_ONLY=true
 fi
@@ -46,21 +52,28 @@ fi
 
 if [[ "$IMPORT_ONLY" == true ]]; then
     echo "==> Checking imported codesigning identity (trust not yet applied):"
-    security find-identity -p codesigning "$KEYCHAIN" | grep "$CERT_NAME" || {
+    IMPORTED_IDENTITIES="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+    if has_codesign_identity "$CERT_NAME" "$IMPORTED_IDENTITIES"; then
+        grep -F -- "\"$CERT_NAME\"" <<< "$IMPORTED_IDENTITIES" || grep -F -- " $CERT_NAME " <<< "$IMPORTED_IDENTITIES"
+    else
         echo "Error: '$CERT_NAME' not found in codesigning identities." >&2
         exit 1
-    }
+    fi
     exit 0
 fi
 
-if ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "$CERT_NAME"; then
+VALID_IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+if ! has_codesign_identity "$CERT_NAME" "$VALID_IDENTITIES"; then
     echo "==> Trusting '$CERT_NAME' for Code Signing (macOS may prompt for Touch ID / password)..."
     security find-certificate -c "$CERT_NAME" -p "$KEYCHAIN" > "$TMP_DIR/public.pem"
     security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN" "$TMP_DIR/public.pem"
 fi
 
 echo "==> Verified valid codesigning identity:"
-security find-identity -v -p codesigning "$KEYCHAIN" | grep "$CERT_NAME" || {
+VALID_IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+if has_codesign_identity "$CERT_NAME" "$VALID_IDENTITIES"; then
+    grep -F -- "\"$CERT_NAME\"" <<< "$VALID_IDENTITIES" || grep -F -- " $CERT_NAME " <<< "$VALID_IDENTITIES"
+else
     echo "Error: '$CERT_NAME' is still not a valid trusted codesigning identity." >&2
     exit 1
-}
+fi

@@ -1,3 +1,5 @@
+import AppKit
+import ApplicationServices
 import CoreGraphics
 import CoreImage
 import CoreText
@@ -189,6 +191,42 @@ runTest("focusGuardCompare") {
     try expect(!pbDiff.isClean && pbDiff.pasteboardChanged, "pasteboard change should be detected")
 }
 
+runTest("focusGuardSpaceChangeObserverAndCompare") {
+    let base = EnvironmentSnapshot(frontmostBundleID: "com.google.Chrome", frontmostPID: 100, mouseLocation: CGPoint(x: 500, y: 500), pasteboardChangeCount: 42)
+    let center = NotificationCenter()
+    func post(_ times: Int = 1) { for _ in 0..<times { center.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil) } }
+
+    let unobserved = FocusGuard.compare(before: base, after: base)
+    try expect(unobserved.isClean && unobserved.spaceChangeCount == nil, "default compare must stay clean with nil spaceChangeCount")
+
+    let obs0 = SpaceChangeObserver(notificationCenter: center)
+    let diff0 = FocusGuard.compare(before: base, after: base, spaceChangeCount: obs0.stop())
+    try expect(diff0.isClean && diff0.spaceChangeCount == 0, "zero observed space changes should stay clean")
+
+    let obsSwitch = SpaceChangeObserver(notificationCenter: center)
+    post()
+    center.post(name: Notification.Name("com.local.WeComLoginHelper.unrelated"), object: nil)
+    post()
+    let countSwitch = obsSwitch.stop()
+    post()
+    let diffSwitch = FocusGuard.compare(before: base, after: base, spaceChangeCount: countSwitch)
+    try expect(countSwitch == 2 && obsSwitch.stop() == 2 && !diffSwitch.isClean && !diffSwitch.focusChanged && !diffSwitch.pasteboardChanged && abs(diffSwitch.mouseMovedDistance) < 0.001 && diffSwitch.spaceChangeCount == 2, "round-trip space switch must dirty diff and freeze after stop")
+
+    let obs1 = SpaceChangeObserver(notificationCenter: center)
+    post()
+    let first = obs1.stop()
+    post()
+    let obs2 = SpaceChangeObserver(notificationCenter: center)
+    try expect(first == 1 && obs2.stop() == 0, "sequential runs must stay isolated")
+
+    let obsA = SpaceChangeObserver(notificationCenter: center)
+    let obsB = SpaceChangeObserver(notificationCenter: center)
+    post()
+    let countA = obsA.stop()
+    post()
+    try expect(countA == 1 && obsB.stop() == 2, "stopping one observer must not remove another")
+}
+
 runTest("confirmPageParserDefaultWeComOAuth") {
     let loadingPage = ConfirmPageSnapshot(
         url: "https://open.work.weixin.qq.com/wwopen/sso/qrConnect",
@@ -247,6 +285,69 @@ runTest("confirmPageParserErrorPages") {
         buttonTitles: []
     )
     try expect(ConfirmPageParser.evaluate(err2, policy: examplePolicy) == .errorPage(message: "二维码已过期，请刷新重试"), "已过期 should return errorPage")
+}
+
+runTest("confirmPageParserErrorOrderAndOAuthHost") {
+    let oauthUnloadedError = ConfirmPageSnapshot(
+        url: "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?state=abc",
+        webAreaDescription: "",
+        isLoaded: false,
+        staticTexts: ["  二维码已过期，请刷新重试  "],
+        buttonTitles: []
+    )
+    try expect(
+        ConfirmPageParser.evaluate(oauthUnloadedError, policy: examplePolicy) == .errorPage(message: "二维码已过期，请刷新重试"),
+        "WeCom OAuth host error should return errorPage even when not trusted and unloaded"
+    )
+
+    let trustedUnloadedError = ConfirmPageSnapshot(
+        url: "https://sso.example.com/scanQRCodeAuthorize",
+        webAreaDescription: "扫码认证",
+        isLoaded: false,
+        staticTexts: ["授权失败"],
+        buttonTitles: []
+    )
+    try expect(
+        ConfirmPageParser.evaluate(trustedUnloadedError, policy: examplePolicy) == .errorPage(message: "授权失败"),
+        "Trusted host error should return errorPage even when unloaded"
+    )
+
+    let untrustedError = ConfirmPageSnapshot(
+        url: "https://evil.other.com/page",
+        webAreaDescription: "",
+        isLoaded: true,
+        staticTexts: ["参数错误"],
+        buttonTitles: []
+    )
+    if case .unrecognized = ConfirmPageParser.evaluate(untrustedError, policy: examplePolicy) {
+        // expected
+    } else {
+        throw AssertionFailure(description: "Untrusted non-OAuth host with error keyword must be unrecognized, not errorPage")
+    }
+
+    let emptyUrlError = ConfirmPageSnapshot(
+        url: "",
+        webAreaDescription: "",
+        isLoaded: false,
+        staticTexts: ["参数错误"],
+        buttonTitles: []
+    )
+    try expect(
+        ConfirmPageParser.evaluate(emptyUrlError, policy: examplePolicy) == .loading,
+        "Empty URL with error keyword must stay loading"
+    )
+
+    let aboutBlankError = ConfirmPageSnapshot(
+        url: "about:blank",
+        webAreaDescription: "",
+        isLoaded: true,
+        staticTexts: ["参数错误"],
+        buttonTitles: []
+    )
+    try expect(
+        ConfirmPageParser.evaluate(aboutBlankError, policy: examplePolicy) == .loading,
+        "about:blank with error keyword must stay loading"
+    )
 }
 
 runTest("confirmPageParserUntrustedURL") {
@@ -382,7 +483,32 @@ runTest("confirmPageParserConfirmButtonWithoutCancel") {
     )
     try expect(
         ConfirmPageParser.evaluate(assistantConfirm, policy: examplePolicy) == .valid(systemPrompt: "内部审批助手"),
-        "Confirm button without cancel button should be valid"
+        "System-name-only confirm page on trusted confirm path should be valid"
+    )
+
+    let corpPolicy = ConfirmPagePolicy(trustedHosts: ["auth.corp.example"])
+    let realPage = ConfirmPageSnapshot(
+        url: "https://auth.corp.example/scanQRCodeAuthorize",
+        webAreaDescription: "扫码认证",
+        isLoaded: true,
+        staticTexts: ["内部管理助手"],
+        buttonTitles: ["确认"]
+    )
+    try expect(
+        ConfirmPageParser.evaluate(realPage, policy: corpPolicy) == .valid(systemPrompt: "内部管理助手"),
+        "Real scanQRCodeAuthorize page with system name only should be valid"
+    )
+
+    let explicitAssistantConfirm = ConfirmPageSnapshot(
+        url: "https://sso.example.com/scanQRCodeAuthorize",
+        webAreaDescription: "扫码认证",
+        isLoaded: true,
+        staticTexts: ["内部审批助手登录确认"],
+        buttonTitles: ["确认"]
+    )
+    try expect(
+        ConfirmPageParser.evaluate(explicitAssistantConfirm, policy: examplePolicy) == .valid(systemPrompt: "内部审批助手登录确认"),
+        "Explicit login prompt with single confirm button and no cancel should be valid"
     )
 }
 
@@ -520,17 +646,176 @@ runTest("confirmPageParserStrictGuards") {
         staticTexts: ["取消登录"],
         buttonTitles: ["登录"]
     )
-    if case .unrecognized = ConfirmPageParser.evaluate(missingPrompt, policy: examplePolicy) {
+    try expect(
+        ConfirmPageParser.evaluate(missingPrompt, policy: examplePolicy) == .valid(systemPrompt: "扫码认证"),
+        "Trusted confirm page with cancel label only should fall back to webAreaDescription"
+    )
+
+    let negativeWarning = ConfirmPageSnapshot(
+        url: "https://sso.example.com/scanQRCodeAuthorize",
+        webAreaDescription: "扫码认证",
+        isLoaded: true,
+        staticTexts: ["内部管理助手", "请勿确认"],
+        buttonTitles: ["确认"]
+    )
+    if case .unrecognized = ConfirmPageParser.evaluate(negativeWarning, policy: examplePolicy) {
         // expected
     } else {
-        throw AssertionFailure(description: "Missing system prompt must be unrecognized")
+        throw AssertionFailure(description: "Page containing negative warning phrase must be unrecognized")
     }
+}
+
+func makeQRImage(_ payloads: [String]) throws -> CGImage {
+    let pad = 40
+    let gap = 50
+    var qrs: [CGImage] = []
+    let ciContext = CIContext()
+    for p in payloads {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            throw AssertionFailure(description: "CIQRCodeGenerator unavailable")
+        }
+        filter.setValue(p.data(using: .utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let out = filter.outputImage else { throw AssertionFailure(description: "no outputImage") }
+        let scaled = out.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cg = ciContext.createCGImage(scaled, from: scaled.extent) else {
+            throw AssertionFailure(description: "createCGImage failed")
+        }
+        qrs.append(cg)
+    }
+
+    let totalW = max(200, pad * 2 + qrs.reduce(0) { $0 + $1.width } + max(0, qrs.count - 1) * gap)
+    let totalH = max(200, pad * 2 + (qrs.map(\.height).max() ?? 100))
+    guard let ctx = CGContext(
+        data: nil,
+        width: totalW,
+        height: totalH,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw AssertionFailure(description: "CGContext failed")
+    }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+    ctx.interpolationQuality = .none
+    var curX = pad
+    for cg in qrs {
+        ctx.draw(cg, in: CGRect(x: curX, y: pad, width: cg.width, height: cg.height))
+        curX += cg.width + gap
+    }
+    guard let img = ctx.makeImage() else { throw AssertionFailure(description: "makeImage failed") }
+    return img
+}
+
+runTest("urlValidatorKnownLoginPathsAndStrictParams") {
+    let weCom: Set<String> = ["open.work.weixin.qq.com"]
+    let sso: Set<String> = ["sso.example.com"]
+    let validCases: [(String, Set<String>, Int)] = [
+        ("https://sso.example.com/oa/scanCallBack?b=2&key=SELF_KEY_123&a=1", sso, 12),
+        ("https://sso.example.com/corp/v2/scanCallBack?key=NESTED_KEY", sso, 10),
+        ("https://sso.example.com/corp/login?token=TOK_123456", sso, 10),
+        ("https://open.work.weixin.qq.com/wwopen/sso/qrConnect?appid=ww123&key=WK_987", weCom, 6)
+    ]
+    for (raw, hosts, len) in validCases {
+        let res = URLValidator.validate(raw, allowedHosts: hosts)
+        try expect(res.isValid && res.keyLength == len && res.url?.absoluteString == raw, "valid URL rejected or rewritten: \(raw)")
+    }
+    let badURLs: [(String, Set<String>)] = [
+        ("https://open.work.weixin.qq.com/news/42", weCom),
+        ("https://open.work.weixin.qq.com/news?key=abc", weCom),
+        ("https://open.work.weixin.qq.com/wwopen/sso/qrConnect?code=abc", weCom),
+        ("https://open.work.weixin.qq.com/wwopen/sso/qrConnect?state=abc", weCom),
+        ("https://open.work.weixin.qq.com/prefix/wwopen/sso/qrConnect?key=abc", weCom),
+        ("https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=a&KEY=b", weCom),
+        ("https://open.work.weixin.qq.com/wwopen/sso/qrConnect?KEY=abc", weCom),
+        ("https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=a%20b", weCom),
+        ("https://sso.example.com/scanCallBack?code=abc", sso),
+        ("https://sso.example.com/scanCallBack/extra?key=abc", sso),
+        ("https://sso.example.com/my-scanCallBack?key=abc", sso),
+        ("https://sso.example.com/news/../scanCallBack?key=abc", sso),
+        ("https://sso.example.com/oa%2F..%2FscanCallBack?key=abc", sso),
+        ("https://sso.example.com/oa//scanCallBack?key=abc", sso),
+        ("https://sso.example.com/scanCallBack/?key=abc", sso),
+        ("https://sso.example.com/login?key=abc", sso),
+        ("https://*.example.com/login?token=abc", ["*.example.com"])
+    ]
+    for (raw, hosts) in badURLs {
+        try expect(!URLValidator.validate(raw, allowedHosts: hosts).isValid, "must reject: \(raw)")
+    }
+    try expect(!URLValidator.validate("https://sso.example.com/scanCallBack?key=abc", allowedHosts: sso, requiredPathPrefix: "/scanCall").isValid, "prefix must match whole segment")
+    try expect(!URLValidator.hostMatches("*.example.com", allowedPatterns: ["*.example.com"]), "must reject literal wildcard host")
+}
+
+runTest("selectionRouterRejectsNonLoginQRCodesAndProtectsTrustEntry") {
+    let allowed: Set<String> = ["open.work.weixin.qq.com", "sso.example.com"]
+    let normal = [
+        "https://open.work.weixin.qq.com/news/42",
+        "https://open.work.weixin.qq.com/news?key=S1",
+        "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?code=S2",
+        "https://other.example.org/news/42",
+        "https://other.example.org/docs?code=S3&state=OK",
+        "https://other.example.org/scanCallBack?key=a&key=b"
+    ]
+    for p in normal {
+        let route = SelectionRouter.classify(cgImage: try makeQRImage([p]), allowedHosts: allowed)
+        try expect(route == .normalImage, "non-login QR must be normalImage: \(p), got \(route)")
+    }
+    let unlisted = "https://other.example.org/oa/scanCallBack?b=2&key=SECRET_6&a=1"
+    if case .unlistedQR(let url, let host, let redacted) = SelectionRouter.classify(cgImage: try makeQRImage([unlisted]), allowedHosts: allowed) {
+        try expect(url == unlisted && host == "other.example.org" && !redacted.contains("SECRET_6"), "unlistedQR mismatch")
+    } else {
+        throw AssertionFailure(description: "valid unlisted login QR should route to unlistedQR")
+    }
+    let selfHosted = "https://sso.example.com/oa/scanCallBack?b=2&key=SELF_7&a=1"
+    try expect(SelectionRouter.classify(cgImage: try makeQRImage([selfHosted]), allowedHosts: allowed) == .weComLogin(url: selfHosted, host: "sso.example.com"), "self-hosted QR should route to weComLogin")
+}
+
+runTest("confirmPageParserRejectsSettingsAndSpoofingAndKeepsValidConfirm") {
+    let mock = MockWeComBackend()
+    do {
+        _ = try WeComFlowEngine.execute(url: "https://open.work.weixin.qq.com/news/42", options: LoginOptions(), backend: mock)
+        throw AssertionFailure(description: "engine must reject /news/42")
+    } catch WeComDriverError.invalidURL {
+        try expect(mock.selectCount == 0 && mock.writeCount == 0 && mock.returnCount == 0 && mock.linkPressCount == 0 && mock.confirmPressCount == 0, "engine must not touch WeCom")
+    }
+    func snap(_ url: String, desc: String = "", texts: [String], buttons: [String]) -> ConfirmPageSnapshot {
+        ConfirmPageSnapshot(url: url, webAreaDescription: desc, isLoaded: true, staticTexts: texts, buttonTitles: buttons)
+    }
+    let ssoPolicy = ConfirmPagePolicy(trustedHosts: ["sso.example.com"])
+    let rejects: [(String, ConfirmPageSnapshot, ConfirmPagePolicy)] = [
+        ("preferences save", snap("https://sso.example.com/preferences", texts: ["是否保存设置"], buttons: ["确认", "取消"]), ssoPolicy),
+        ("preferences spoofed desc", snap("https://sso.example.com/preferences", desc: "扫码认证", texts: ["是否保存设置"], buttons: ["确认", "取消"]), examplePolicy),
+        ("query+desc spoof", snap("https://sso.example.com/preferences?next=/scanQRCodeAuthorize", desc: "扫码认证", texts: ["OA 系统登录确认"], buttons: ["确认登录"]), examplePolicy),
+        ("save on confirm path", snap("https://sso.example.com/scanQRCodeAuthorize", texts: ["是否保存设置"], buttons: ["确认", "取消"]), ssoPolicy),
+        ("conflict prompt", snap("https://sso.example.com/scanQRCodeAuthorize", texts: ["OA 系统登录确认", "是否保存设置"], buttons: ["确认"]), ssoPolicy),
+        ("conflict button", snap("https://sso.example.com/scanQRCodeAuthorize", texts: ["OA 系统登录确认"], buttons: ["确认", "保存"]), ssoPolicy),
+        ("negated prompt", snap("https://sso.example.com/scanQRCodeAuthorize", texts: ["请勿确认登录"], buttons: ["确认登录"]), ssoPolicy),
+        ("do not login prompt", snap("https://sso.example.com/scanQRCodeAuthorize", texts: ["内部管理助手", "不要登录"], buttons: ["确认"]), ssoPolicy),
+        ("suffix path", snap("https://sso.example.com/scanQRCodeAuthorize/extra", texts: ["OA 系统登录确认"], buttons: ["确认登录"]), ssoPolicy),
+        ("prefix path", snap("https://sso.example.com/oa/scanQRCodeAuthorize", texts: ["OA 系统登录确认"], buttons: ["确认登录"]), ssoPolicy),
+        ("traversal path", snap("https://sso.example.com/news/../scanQRCodeAuthorize", texts: ["OA 系统登录确认"], buttons: ["确认登录"]), ssoPolicy),
+        ("wwopen prefix", snap("https://open.work.weixin.qq.com/p/wwopen/sso/confirm", texts: ["内部门户登录确认"], buttons: ["确认登录"]), ConfirmPagePolicy()),
+        ("button on callback", snap("https://sso.example.com/scanCallBack?key=U", texts: ["OA 系统登录确认"], buttons: ["确认"]), ssoPolicy)
+    ]
+    for (name, s, p) in rejects {
+        let v = ConfirmPageParser.evaluate(s, policy: p)
+        if case .unrecognized = v { } else { throw AssertionFailure(description: "\(name) must be unrecognized, got \(v)") }
+    }
+    if case .ambiguous = ConfirmPageParser.evaluate(snap("https://sso.example.com/scanQRCodeAuthorize", texts: ["请确认登录 OA 系统"], buttons: ["  确认  ", "确认登录"]), policy: ssoPolicy) { } else {
+        throw AssertionFailure(description: "trimmed duplicate buttons must be ambiguous")
+    }
+    try expect(ConfirmPageParser.evaluate(snap("https://open.work.weixin.qq.com/wwopen/sso/confirm", texts: ["请确认登录内部系统", "取消"], buttons: ["允许登录"])) == .valid(systemPrompt: "请确认登录内部系统"), "valid wwopen confirm failed")
+    try expect(ConfirmPageParser.evaluate(snap("https://sso.example.com/scanQRCodeAuthorize?from=oa", texts: ["内部系统授权确认", "取消"], buttons: ["确认授权"]), policy: ssoPolicy) == .valid(systemPrompt: "内部系统授权确认"), "valid scanQRCodeAuthorize failed")
+    try expect(ConfirmPageParser.evaluate(snap("https://sso.example.com/preferences", texts: ["参数错误"], buttons: []), policy: ssoPolicy) == .errorPage(message: "参数错误"), "error page must stay errorPage")
 }
 
 final class MockWeComBackend: WeComFlowBackend {
     var chatMatches: (Int, Bool) = (1, false)
     var selectSucceeds = true
     var focusAvailable = true
+    var visibilityConfirmed = true
     var currentHeader = "其他同事"
     var composeText = ""
     var composeHasAttachments = false
@@ -539,6 +824,8 @@ final class MockWeComBackend: WeComFlowBackend {
     var confirmCandidates: [ConfirmWindowCandidate] = [
         ConfirmWindowCandidate(id: "win-1", verdict: .valid(systemPrompt: "OA 系统登录确认"), hasLoginButton: true)
     ]
+    var pendingPolls: [[ConfirmWindowCandidate]] = []
+    var pollCount = 0
     var completionResult: ConfirmCompletionResult = .completed
     var simulateUserSwitchedChatDuringRun = false
 
@@ -550,18 +837,40 @@ final class MockWeComBackend: WeComFlowBackend {
     var closeCount = 0
     var restoreCount = 0
     var revealCount = 0
+    var bubbleDiagCount = 0
+    var stopStealthCount = 0
+    var restoredHeader: String?
+    var headerCheckCount = 0
+    var lifecycleEvents: [String] = []
+    var simulatedTakeoverReason: UserTakeoverReason?
+    var markedTakeoverReasons: [UserTakeoverReason] = []
+    var onWriteCompose: (() throws -> Void)?
+    var onHasNewMessageLink: (() -> Void)?
+    var onPollConfirm: ((Int) -> Void)?
+    var onWaitCompletion: (() -> Void)?
+    var onCloseConfirmWindow: (() -> Void)?
+    var onBeforeReveal: (() -> Void)?
+    var onPostReturnFail: (() -> Void)?
+    var postReturnSucceeds = true
 
-    func prepareMainWindow(onProgress: ((String) -> Void)?) throws {}
+    func prepareMainWindow(onProgress: ((String) -> Void)?) throws {
+        guard visibilityConfirmed else { throw WeComDriverError.windowVisibilityUnconfirmed }
+    }
     func locateChat(named: String) -> (matchCount: Int, currentHeaderMatches: Bool) { chatMatches }
     func selectChatAndVerifyHeader(named: String) -> Bool {
         selectCount += 1
         if selectSucceeds { currentHeader = named }
         return selectSucceeds
     }
-    func isChatHeaderMatching(_ name: String) -> Bool { currentHeader == name }
+    func isChatHeaderMatching(_ name: String) -> Bool {
+        headerCheckCount += 1
+        return currentHeader == name
+    }
     func restorePreviousChatIfStillOn(expectedChat: String) -> Bool {
         guard currentHeader == expectedChat else { return false }
         restoreCount += 1
+        lifecycleEvents.append("restore")
+        if let restoredHeader { currentHeader = restoredHeader }
         return true
     }
     func inspectComposeBoxIfVisible() -> (text: String, hasAttachments: Bool)? { (composeText, composeHasAttachments) }
@@ -570,32 +879,116 @@ final class MockWeComBackend: WeComFlowBackend {
         guard focusAvailable else { throw WeComDriverError.inputFocusUnavailable }
         writeCount += 1
         composeText = text
+        try onWriteCompose?()
     }
     func countMatchingMessageLinks(url: String) -> Int { preExistingLinks }
     func postReturnOnce() -> Bool {
         returnCount += 1
+        guard postReturnSucceeds else {
+            onPostReturnFail?()
+            return false
+        }
         if linkAppearsAfterReturn { preExistingLinks += 1 }
         return true
     }
-    func hasNewMatchingMessageLink(url: String, previousCount: Int) -> Bool { preExistingLinks > previousCount }
+    func hasNewMatchingMessageLink(url: String, previousCount: Int) -> Bool {
+        onHasNewMessageLink?()
+        return preExistingLinks > previousCount
+    }
+    func logMessageNotDetectedDiagnostics(expectedURL: String, preSendCount: Int) { bubbleDiagCount += 1 }
     func pressNewMessageLink(url: String, previousCount: Int) throws { linkPressCount += 1 }
-    func pollNewConfirmWindows() -> [ConfirmWindowCandidate] { confirmCandidates }
+    func pollNewConfirmWindows() -> [ConfirmWindowCandidate] {
+        pollCount += 1
+        onPollConfirm?(pollCount)
+        return pendingPolls.isEmpty ? confirmCandidates : pendingPolls.removeFirst()
+    }
     func pressConfirmButton(windowID: String) -> Bool {
         confirmPressCount += 1
         if simulateUserSwitchedChatDuringRun { currentHeader = "用户新切的群" }
         return true
     }
-    func waitForConfirmCompletion(windowID: String) -> ConfirmCompletionResult { completionResult }
+    func waitForConfirmCompletion(windowID: String) -> ConfirmCompletionResult {
+        onWaitCompletion?()
+        return completionResult
+    }
     func closeConfirmWindow(windowID: String) -> Bool {
         closeCount += 1
+        onCloseConfirmWindow?()
         return true
     }
-    func revealForManualConfirm() { revealCount += 1 }
-    func stopStealth() -> StealthReport? { nil }
+    func revealForManualConfirm() {
+        onBeforeReveal?()
+        revealCount += 1
+        lifecycleEvents.append("reveal")
+    }
+    func takeoverReason() -> UserTakeoverReason? { simulatedTakeoverReason }
+    func markUserTakeover(_ reason: UserTakeoverReason) {
+        markedTakeoverReasons.append(reason)
+        lifecycleEvents.append("markTakeover")
+        simulatedTakeoverReason = reason
+    }
+    func stopStealth() -> StealthReport? {
+        stopStealthCount += 1
+        lifecycleEvents.append("stopStealth")
+        return nil
+    }
     func sleepInterval(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: min(seconds, 0.005)) }
 }
 
 let validTestURL = "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=TEST_KEY_123456"
+
+runTest("foregroundWeComUsesConfiguredHidingMode") {
+    let app = NSRunningApplication.current
+    for observeOnly in [false, true] {
+        let guardObj = StealthGuard(weComPID: app.processIdentifier, previousFrontApp: app, observeOnly: observeOnly)
+        try expect(guardObj.isHidingEnabled == !observeOnly, "starting in the foreground must not disable hiding")
+    }
+}
+
+runTest("liveBackendAndGuardIgnoreActivityButKeepFirstTargetMismatch") {
+    let app = NSRunningApplication.current
+    let guardObj = StealthGuard(weComPID: app.processIdentifier, previousFrontApp: app)
+    let backend = LiveWeComBackend(options: LoginOptions())
+    for event: UserTakeoverReason in [.appActivated, .appUnhidden, .userInteracted, .windowSwitched] {
+        guardObj.markUserTakeover(event)
+        backend.markUserTakeover(event)
+        try expect(!guardObj.hasUserTakenOver && backend.takeoverReason() == nil, "ignore \(event)")
+    }
+    for change: UserTakeoverReason in [.composeChanged, .chatSwitched] {
+        guardObj.markUserTakeover(change)
+        backend.markUserTakeover(change)
+    }
+    try expect(guardObj.userTakeoverReason == .composeChanged && backend.takeoverReason() == .composeChanged,
+               "record the first actual change")
+}
+
+runTest("windowActivityDoesNotCancelOrRepeatLogin") {
+    let mock = MockWeComBackend()
+    mock.simulatedTakeoverReason = .appActivated
+    mock.onWriteCompose = { [weak mock] in mock?.simulatedTakeoverReason = .userInteracted }
+    mock.onHasNewMessageLink = { [weak mock] in mock?.simulatedTakeoverReason = .appUnhidden }
+    mock.onPollConfirm = { [weak mock] _ in mock?.simulatedTakeoverReason = .windowSwitched }
+    let report = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+    try expect(report.confirmed && !report.takeoverDetected && mock.markedTakeoverReasons.isEmpty,
+               "window events alone must not interrupt login")
+    try expect(mock.writeCount == 1 && mock.returnCount == 1 && mock.confirmPressCount == 1 &&
+               mock.restoreCount == 1 && mock.stopStealthCount == 1, "complete each step once")
+}
+
+runTest("windowActivityCannotMaskWrongChatBeforeReturn") {
+    let mock = MockWeComBackend()
+    mock.onWriteCompose = { [weak mock] in
+        mock?.simulatedTakeoverReason = .userInteracted
+        mock?.currentHeader = "另一会话"
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+        throw AssertionFailure(description: "wrong chat must stop the send")
+    } catch WeComDriverError.userTakeover {
+        try expect(mock.markedTakeoverReasons == [.chatSwitched] && mock.returnCount == 0 &&
+                   mock.restoreCount == 0, "use the actual header mismatch to stop before Return")
+    }
+}
 
 runTest("recentLinksPreserveBaselineAndNewestOrder") {
     var visited: [Int] = []
@@ -627,6 +1020,28 @@ runTest("composeGraceOnlyCreditsStableMissingInput") {
     try expect(WeComDriver.composeGrace(since: nil, now: start + .seconds(1)) == 0.25, "fresh chat must keep the full wait")
 }
 
+runTest("menuCanArriveAfterChatHeaderWithoutPressingTwice") {
+    var reads = 0
+    let result: MenuModeToggleMatch<Int> = WeComDriver.waitForMenuModeToggle(
+        find: { reads += 1; return reads == 3 ? .found(7) : .notFound },
+        stop: { false }
+    )
+    try expect(result == .found(7) && reads == 3, "a loading chat can initially expose neither editor nor button")
+}
+
+runTest("menuRetryStopsOnEditorTakeoverOrUnsafeButton") {
+    for state in [MenuModeToggleMatch<Int>.disabled, .ambiguous(2), .found(1)] {
+        var reads = 0
+        let result = WeComDriver.waitForMenuModeToggle(find: { reads += 1; return state }, stop: { false })
+        try expect(result == state && reads == 1, "only a missing button may be polled")
+    }
+    var reads = 0
+    let result: MenuModeToggleMatch<Int> = WeComDriver.waitForMenuModeToggle(
+        find: { reads += 1; return .notFound }, stop: { reads > 0 }
+    )
+    try expect(result == .notFound && reads == 1, "stop polling if an editor appears or control passes to the user")
+}
+
 runTest("newMessagePollSkipsHistoryOnlyForFirstTwoMisses") {
     let rows = Array(1...15)
     var visited: [Int] = []
@@ -642,6 +1057,72 @@ runTest("newMessagePollSkipsHistoryOnlyForFirstTwoMisses") {
     try expect(check(0, 2, 14) == [14] && visited == [15, 14], "fall back when another message arrives")
     try expect(check(0, 2, -1).isEmpty && visited.count == 12, "fallback must retain full search window")
     try expect(check(1, 0, 15).count == 1 && visited.count == 12, "old matching links require the full check")
+}
+
+runTest("conversationFastPathRequiresKnownTitleGeometry") {
+    let cell = CGRect(x: 100, y: -900, width: 260, height: 64)
+    let title = CGRect(x: 169, y: -888, width: 80, height: 20)
+    func known(_ rect: CGRect, _ count: Int) -> Bool {
+        WeComDriver.isStandardTitle(cell: cell, childCount: count, title: rect)
+    }
+    try expect(known(title, 5) && known(title, 7), "known offscreen rows should qualify")
+    try expect(!known(title.offsetBy(dx: 0, dy: 20), 5), "preview is not a title")
+    try expect(!known(title.offsetBy(dx: 100, dy: 0), 5), "time label is not a title")
+    try expect(!known(title, 2) && !known(title, 8) && !known(.zero, 5), "unfamiliar rows must fall back")
+}
+
+runTest("conversationFastPathChecksEveryRowAndVerifiesCandidates") {
+    var checked: [Int] = []
+    let titles: [Int: String] = [0: "target", 1: "other", 3: "", 668: "target"]
+    let matches = (0...668).filter { row in
+        WeComDriver.matchesConversation("target", title: titles[row] ?? (row == 2 ? nil : "other")) {
+            checked.append(row)
+            return row == 0 || row == 668
+        }
+    }
+    try expect(matches == [0, 668], "last offscreen duplicate must block sending")
+    try expect(checked == [0, 2, 3, 668], "verify candidates, empty titles and unknown layouts")
+    try expect(!WeComDriver.matchesConversation("target", title: "target") { false }, "candidate must survive full check")
+}
+
+runTest("scrollWaitDoesNotPollFullConversationList") {
+    var scans = 0
+    var reads = 0
+    func scan() -> [Int] { scans += 1; return [] }
+    let missed = WeComDriver.afterScroll(atTop: { reads += 1; return reads >= 2 }, stop: { false }, scan: scan)
+    try expect(missed == [] && scans == 1 && reads >= 2, "a miss must not cause a second scan")
+    let stopped = WeComDriver.afterScroll(atTop: { true }, stop: { true }, scan: scan)
+    try expect(stopped == nil && scans == 1, "stop before scanning if interrupted")
+}
+
+runTest("scrollTimeoutScansOnceAndPreservesDuplicates") {
+    var scans = 0
+    let result = WeComDriver.afterScroll(atTop: { false }, stop: { false }) {
+        scans += 1
+        return [1, 669]
+    }
+    try expect(scans == 1 && result == [1, 669], "a delayed scrollbar must not repeat or truncate the scan")
+}
+
+runTest("controlPathRevalidatesLiveTreeAndSkipsTables") {
+    var path: [Int]?
+    var tree = [0: [1, 2], 1: [3], 2: [4]]
+    var visited: [Int] = []
+    func find() -> Int? {
+        visited = []
+        return AXHelper.findControl(0, maxDepth: 3, maxNodes: 10, path: &path, children: { tree[$0] ?? [] }) { node in
+            visited.append(node)
+            if node == 5 { return .skipChildren }
+            return node == 4 ? .stop : .descend
+        }
+    }
+    try expect(find() == 4 && path == [1, 0], "remember the matching path")
+    try expect(find() == 4 && visited == [0, 2, 4], "revalidate each ancestor and the current leaf")
+    tree[0] = [2, 5]
+    tree[5] = [4]
+    try expect(find() == 4 && path == [0, 0], "skip new table and rediscover a moved control")
+    tree[2] = []
+    try expect(find() == nil && path == nil, "detached controls cannot satisfy a guard")
 }
 
 runTest("conversationTitleIgnoresPreviewAndSkipsUnrelatedGeometry") {
@@ -711,16 +1192,536 @@ runTest("flowTimingContainsOnlyStageNamesAndNumbers") {
     _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock, onTiming: { lines.append($0) })
     let fields = lines.first?.split(separator: " ") ?? []
     try expect(lines.count == 1 && fields.map { $0.split(separator: "=").first! } ==
-        ["prepare", "locate", "switchChat", "compose", "baseline", "send", "bubble", "open", "page", "confirm", "cleanup", "total"], "missing or unexpected timing fields")
-    try expect(fields.allSatisfy { Int($0.split(separator: "=").last!) != nil }, "timings must contain only milliseconds")
+        ["prepare", "locate", "switchChat", "compose", "baseline", "send", "bubble", "open", "page", "confirm", "cleanup", "total", "spaceChanges"], "missing or unexpected timing fields")
+    try expect(fields.dropLast().allSatisfy { Int($0.split(separator: "=").last ?? "") != nil }, "timings must contain only milliseconds")
+    guard let spaceField = fields.last,
+          let spaceValue = Int(spaceField.split(separator: "=").last ?? ""),
+          spaceValue >= 0 else {
+        throw AssertionFailure(description: "spaceChanges must be a non-negative integer count")
+    }
     mock.composeText = "private draft"
     lines = []
     do {
         _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock, onTiming: { lines.append($0) })
         throw AssertionFailure(description: "expected draft refusal")
     } catch WeComDriverError.composeBoxNotEmpty {
-        try expect(lines.count == 1 && lines[0].contains("compose=") && !lines[0].contains("private") && !lines[0].contains("TEST_KEY"), "failed stage must be recorded without sensitive values")
+        let failFields = lines.first?.split(separator: " ") ?? []
+        try expect(
+            lines.count == 1
+                && failFields.contains(where: { $0.hasPrefix("compose=") })
+                && failFields.contains(where: { $0.hasPrefix("total=") })
+                && failFields.last.map { $0.hasPrefix("spaceChanges=") && Int($0.split(separator: "=").last ?? "") != nil } == true
+                && !lines[0].contains("private")
+                && !lines[0].contains("TEST_KEY"),
+            "failed stage and spaceChanges must be recorded without sensitive values"
+        )
     }
+}
+
+runTest("flowEngineSpaceChangeWiringAndDryRun") {
+    let center = NotificationCenter()
+    var lastTiming = ""
+    func run(_ opts: LoginOptions = LoginOptions(), mock: MockWeComBackend = MockWeComBackend(), trigger: String? = nil, posts: Int = 0) throws -> LoginRunReport {
+        var lines: [String] = []
+        var posted = false
+        defer { lastTiming = lines.count == 1 ? lines[0] : "" }
+        return try WeComFlowEngine.execute(
+            url: validTestURL, options: opts, backend: mock, onTiming: { lines.append($0) },
+            onProgress: { msg in
+                if !posted, let trigger, msg.contains(trigger) {
+                    posted = true
+                    for _ in 0..<posts { center.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil) }
+                }
+            }, spaceNotificationCenter: center
+        )
+    }
+    let r0 = try run()
+    try expect(r0.focusDiff.spaceChangeCount == 0 && lastTiming.hasSuffix(" spaceChanges=0"), "expected 0 space changes")
+    let r2 = try run(trigger: "[1/6]", posts: 2)
+    try expect(r2.focusDiff.spaceChangeCount == 2 && !r2.focusDiff.isClean && lastTiming.hasSuffix(" spaceChanges=2"), "mid-run changes must dirty report")
+    center.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+    let rNext = try run()
+    try expect(rNext.focusDiff.spaceChangeCount == 0 && lastTiming.hasSuffix(" spaceChanges=0"), "second run must start at 0")
+    var manual = LoginOptions(); manual.autoConfirm = false
+    let rManual = try run(manual, trigger: "[1/6]", posts: 1)
+    try expect(rManual.outcome == .openedForManualConfirm && rManual.focusDiff.spaceChangeCount == 1 && !rManual.focusDiff.isClean && lastTiming.hasSuffix(" spaceChanges=1"), "manual confirm must report count")
+    let failMock = MockWeComBackend(); failMock.composeText = "draft"
+    do {
+        _ = try run(mock: failMock, trigger: "[2/6]", posts: 1)
+        throw AssertionFailure(description: "expected composeBoxNotEmpty")
+    } catch WeComDriverError.composeBoxNotEmpty {
+        try expect(lastTiming.hasSuffix(" spaceChanges=1"), "failure timing must report spaceChanges=1")
+    }
+    var dry = LoginOptions(); dry.dryRun = true
+    let rDry = try run(dry, trigger: "[预览]", posts: 1)
+    try expect(rDry.focusDiff.spaceChangeCount == nil && lastTiming.hasSuffix(" spaceChanges=unobserved"), "dryRun must report unobserved")
+}
+
+runTest("windowVisibilityTimeoutStopsBeforeChatSelection") {
+    let mock = MockWeComBackend()
+    mock.visibilityConfirmed = false
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+        throw AssertionFailure(description: "unverified visibility must stop the login")
+    } catch WeComDriverError.windowVisibilityUnconfirmed {
+        try expect(mock.selectCount == 0 && mock.writeCount == 0 && mock.returnCount == 0 &&
+                   mock.linkPressCount == 0 && mock.confirmPressCount == 0, "timeout must not operate on any chat")
+    }
+}
+
+runTest("windowHideCoalescesTimerAndObserverRequests") {
+    let start = ContinuousClock.now
+    var cycle = WindowHideCycle()
+    var requests: [Int] = []
+    for ms in stride(from: 0, through: 900, by: 30) {
+        for _ in 0..<2 where cycle.request(visible: true, now: start + .milliseconds(ms)) {
+            requests.append(ms)
+        }
+    }
+    try expect(requests == [0, 300], "one initial hide and only one retry per continuous appearance")
+}
+
+runTest("windowHideStopsRetryAfterClearAndHandlesNewWindow") {
+    let start = ContinuousClock.now
+    var cycle = WindowHideCycle()
+    let events = [(0, false), (1, true), (45, true), (95, false), (110, true), (200, false), (500, false)]
+    let requests = events.compactMap { ms, visible in
+        cycle.request(visible: visible, now: start + .milliseconds(ms)) ? ms : nil
+    }
+    try expect(requests == [1, 110], "skip hidden windows and react immediately to a new appearance")
+}
+
+runTest("minimizedWindowGetsMainFocusBeforeFirstHide") {
+    for initiallyHidden in [false, true] {
+        var hidden = initiallyHidden
+        var main = false
+        var sequence: [String] = []
+        let ok = StealthGuard.restoreBeforeHiding(
+            hiddenWhileSafelyMinimized: { hidden },
+            clearHidden: { sequence.append("clear"); hidden = false },
+            restore: { sequence.append("restore"); return !hidden },
+            prepareFocus: { sequence.append("focus"); main = !hidden },
+            hide: { sequence.append("hide"); hidden = true }
+        )
+        let expected = (initiallyHidden ? ["clear"] : []) + ["restore", "focus", "hide"]
+        try expect(ok && sequence == expected && main && hidden, "a hidden restored window cannot become main without resurfacing")
+    }
+}
+
+runTest("pictureViewerMustYieldFocusBeforeHiding") {
+    for order in [[1, 2], [2, 1]] {
+        let chat = StealthGuard.focusTarget(windows: order, isChat: { $0 == 1 }, isModal: { _ in false })
+        try expect(chat == 1, "select the chat even when the picture viewer is the first window")
+    }
+}
+
+runTest("focusBeforeHideRejectsAmbiguityAndSheets") {
+    func target(_ windows: [Int], modal: Int? = nil) -> Int? {
+        StealthGuard.focusTarget(windows: windows, isChat: { $0 < 3 }, isModal: { $0 == modal })
+    }
+    try expect(target([1, 2]) == nil && target([3]) == nil, "require a unique chat window")
+    try expect(target([1, 3], modal: 3) == nil && target([1], modal: 1) == nil, "do not refocus through a modal window")
+}
+
+runTest("preChatRecoveryRequiresAConfirmedBlocker") {
+    func action(_ clear: Bool, _ hidden: Bool?, _ requests: Int, _ picture: Bool, _ chatFocused: Bool = true) -> StealthGuard.WindowRecovery? {
+        StealthGuard.windowRecovery(offscreen: clear, hidden: hidden, hideRequests: requests, pictureFocused: picture, chatFocused: chatFocused)
+    }
+    try expect(action(true, true, 0, true, true) == .raiseChat, "a hidden picture viewer can hold focus indefinitely")
+    try expect(action(true, true, 0, false, false) == .raiseChat, "a hidden unfocused chat window should trigger recovery")
+    try expect(action(false, false, 3, false, true) == .activate, "a visible window may recover after all three hide requests")
+    try expect(action(true, true, 3, false, true) == nil && action(false, false, 2, true, true) == nil && action(false, false, 2, false, false) == nil, "never show on the normal path or before hide retries complete")
+    try expect(action(false, nil, 3, true, false) == nil && action(false, true, 3, true, false) == nil &&
+               action(true, false, 3, true, false) == nil && action(true, nil, 0, false, false) == nil &&
+               action(true, false, 0, false, false) == nil, "unknown and conflicting states must not trigger a show")
+}
+
+runTest("focusDiagnosticsFormatContainsOnlyStructuredFields") {
+    let hiddenTrue = FocusDiagnostics.format(
+        stage: "establish",
+        mainWindowPresent: true,
+        mainMatches: true,
+        focusedWindowNil: true,
+        focusedWindowMatches: false,
+        editorOwnedByMain: true,
+        focusedElementNil: true,
+        editorFocused: false,
+        axHidden: true,
+        weComFront: false
+    )
+    try expect(
+        hiddenTrue == "stage=establish mainPresent=true mainMatch=true focusedWinNil=true focusedWinMatch=false editorInMain=true focusedUINil=true editorFocused=false axHidden=true weComFront=false",
+        "unexpected hidden=true format: \(hiddenTrue)"
+    )
+
+    let hiddenFalse = FocusDiagnostics.format(
+        stage: "beforeReturn",
+        mainWindowPresent: true,
+        mainMatches: false,
+        focusedWindowNil: false,
+        focusedWindowMatches: false,
+        editorOwnedByMain: false,
+        focusedElementNil: false,
+        editorFocused: false,
+        axHidden: false,
+        weComFront: true
+    )
+    try expect(
+        hiddenFalse == "stage=beforeReturn mainPresent=true mainMatch=false focusedWinNil=false focusedWinMatch=false editorInMain=false focusedUINil=false editorFocused=false axHidden=false weComFront=true",
+        "unexpected hidden=false format: \(hiddenFalse)"
+    )
+
+    let hiddenUnknown = FocusDiagnostics.format(
+        stage: "postReturn",
+        mainWindowPresent: false,
+        mainMatches: false,
+        focusedWindowNil: true,
+        focusedWindowMatches: false,
+        editorOwnedByMain: false,
+        focusedElementNil: true,
+        editorFocused: false,
+        axHidden: nil,
+        weComFront: false
+    )
+    try expect(
+        hiddenUnknown == "stage=postReturn mainPresent=false mainMatch=false focusedWinNil=true focusedWinMatch=false editorInMain=false focusedUINil=true editorFocused=false axHidden=unknown weComFront=false",
+        "unexpected hidden=nil format: \(hiddenUnknown)"
+    )
+}
+
+runTest("switchChatDiagnosticsFormatContainsOnlyStructuredFields") {
+    let failed = SwitchChatDiagnostics.format(
+        outcome: "failed",
+        attempts: 2,
+        fallback: .retrySelect,
+        rowSelectError: 0,
+        tableSelectError: -25204,
+        pressError: nil,
+        rowSelected: false,
+        selectedCount: 1,
+        selectedTarget: false,
+        headerMatched: false,
+        headerCount: 3,
+        windowCount: 0,
+        mainMatches: true,
+        focusedMatches: true,
+        axHidden: true,
+        weComFront: false,
+        takeover: false
+    )
+    try expect(
+        failed == "outcome=failed attempts=2 fallback=retrySelect rowSelErr=0 tableSelErr=-25204 pressErr=none rowSelected=false selectedCount=1 selectedTarget=false headerMatched=false headerCount=3 winCount=0 mainMatch=true focusedMatch=true axHidden=true weComFront=false takeover=false",
+        "unexpected failed SwitchChatDiag format: \(failed)"
+    )
+
+    let recovered = SwitchChatDiagnostics.format(
+        outcome: "recovered",
+        attempts: 2,
+        fallback: .pressRow,
+        rowSelectError: 0,
+        tableSelectError: 0,
+        pressError: 0,
+        rowSelected: true,
+        selectedCount: 1,
+        selectedTarget: true,
+        headerMatched: true,
+        headerCount: 1,
+        windowCount: 1,
+        mainMatches: true,
+        focusedMatches: true,
+        axHidden: false,
+        weComFront: false,
+        takeover: false
+    )
+    try expect(
+        recovered == "outcome=recovered attempts=2 fallback=pressRow rowSelErr=0 tableSelErr=0 pressErr=0 rowSelected=true selectedCount=1 selectedTarget=true headerMatched=true headerCount=1 winCount=1 mainMatch=true focusedMatch=true axHidden=false weComFront=false takeover=false",
+        "unexpected recovered SwitchChatDiag format: \(recovered)"
+    )
+
+    let precheck = SwitchChatDiagnostics.format(
+        outcome: "precheckFailed",
+        attempts: 0,
+        fallback: .none,
+        rowSelectError: nil,
+        tableSelectError: nil,
+        pressError: nil,
+        rowSelected: nil,
+        selectedCount: 0,
+        selectedTarget: false,
+        headerMatched: false,
+        headerCount: 0,
+        windowCount: 0,
+        mainMatches: false,
+        focusedMatches: false,
+        axHidden: nil,
+        weComFront: false,
+        takeover: false
+    )
+    try expect(
+        precheck == "outcome=precheckFailed attempts=0 fallback=none rowSelErr=none tableSelErr=none pressErr=none rowSelected=unknown selectedCount=0 selectedTarget=false headerMatched=false headerCount=0 winCount=0 mainMatch=false focusedMatch=false axHidden=unknown weComFront=false takeover=false",
+        "unexpected precheck SwitchChatDiag format: \(precheck)"
+    )
+}
+
+runTest("switchChatWithRetrySkipsFallbackOnFirstAttemptSuccess") {
+    var initialCalls = 0
+    var fallbackCalls = 0
+    var matched = false
+    let res = WeComDriver.switchChatWithRetry(
+        initialTimeout: 0.05,
+        retryTimeout: 0.05,
+        pollInterval: 0.01,
+        shouldAbort: { false },
+        headerReady: { matched },
+        rowStillValid: { true },
+        selectInitial: {
+            initialCalls += 1
+            matched = true
+            return SwitchChatAttemptResult(rowSelectError: 0, tableSelectError: 0)
+        },
+        selectFallback: { _ in
+            fallbackCalls += 1
+            return (.retrySelect, SwitchChatAttemptResult(rowSelectError: 0, tableSelectError: 0))
+        }
+    )
+    try expect(
+        res.succeeded && res.outcome == "ok" && res.attempts == 1 && res.fallback == .none && initialCalls == 1 && fallbackCalls == 0,
+        "first attempt success must not trigger fallback"
+    )
+}
+
+runTest("switchChatWithRetryRecoversViaFallbackAndRelocatesStaleRow") {
+    var relocateFlags: [Bool] = []
+    var matched = false
+    let recovered = WeComDriver.switchChatWithRetry(
+        initialTimeout: 0.02,
+        retryTimeout: 0.05,
+        pollInterval: 0.01,
+        shouldAbort: { false },
+        headerReady: { matched },
+        rowStillValid: { true },
+        selectInitial: { SwitchChatAttemptResult(rowSelectError: 0, tableSelectError: 0) },
+        selectFallback: { needsRelocate in
+            relocateFlags.append(needsRelocate)
+            matched = true
+            return (.retrySelect, SwitchChatAttemptResult(rowSelectError: 0, tableSelectError: 0))
+        }
+    )
+    try expect(
+        recovered.succeeded && recovered.outcome == "recovered" && recovered.attempts == 2 &&
+        recovered.fallback == .retrySelect && relocateFlags == [false],
+        "valid row timeout should trigger in-place retry fallback"
+    )
+
+    var staleRelocateFlags: [Bool] = []
+    var staleMatched = false
+    let relocated = WeComDriver.switchChatWithRetry(
+        initialTimeout: 0.02,
+        retryTimeout: 0.05,
+        pollInterval: 0.01,
+        shouldAbort: { false },
+        headerReady: { staleMatched },
+        rowStillValid: { true },
+        selectInitial: { SwitchChatAttemptResult(rowSelectError: AXError.invalidUIElement.rawValue, tableSelectError: 0) },
+        selectFallback: { needsRelocate in
+            staleRelocateFlags.append(needsRelocate)
+            staleMatched = true
+            return (.relocateAndSelect, SwitchChatAttemptResult(rowSelectError: 0, tableSelectError: 0))
+        }
+    )
+    try expect(
+        relocated.succeeded && relocated.outcome == "recovered" && relocated.attempts == 2 &&
+        relocated.fallback == .relocateAndSelect && staleRelocateFlags == [true],
+        "invalidUIElement on row should trigger relocate fallback"
+    )
+
+    var mismatchedRelocateFlags: [Bool] = []
+    let blocked = WeComDriver.switchChatWithRetry(
+        initialTimeout: 0.02,
+        retryTimeout: 0.05,
+        pollInterval: 0.01,
+        shouldAbort: { false },
+        headerReady: { false },
+        rowStillValid: { false },
+        selectInitial: { SwitchChatAttemptResult(rowSelectError: 0, tableSelectError: 0) },
+        selectFallback: { needsRelocate in
+            mismatchedRelocateFlags.append(needsRelocate)
+            return nil
+        }
+    )
+    try expect(
+        !blocked.succeeded && blocked.outcome == "failed" && blocked.attempts == 1 &&
+        blocked.fallback == .none && mismatchedRelocateFlags == [true],
+        "refused relocate must stop cleanly after attempt 1"
+    )
+}
+
+runTest("switchChatWithRetryAbortsImmediatelyOnTakeover") {
+    var calls = 0
+    let preTakeover = WeComDriver.switchChatWithRetry(
+        initialTimeout: 0.05,
+        retryTimeout: 0.05,
+        pollInterval: 0.01,
+        shouldAbort: { true },
+        headerReady: { false },
+        rowStillValid: { true },
+        selectInitial: { calls += 1; return SwitchChatAttemptResult(rowSelectError: 0, tableSelectError: 0) },
+        selectFallback: { _ in calls += 1; return (.retrySelect, SwitchChatAttemptResult()) }
+    )
+    try expect(
+        !preTakeover.succeeded && preTakeover.outcome == "takeover" && preTakeover.attempts == 0 && calls == 0,
+        "takeover before attempt 1 must abort with zero AX writes"
+    )
+
+    var aborted = false
+    var fallbackCalls = 0
+    let midTakeover = WeComDriver.switchChatWithRetry(
+        initialTimeout: 0.05,
+        retryTimeout: 0.05,
+        pollInterval: 0.01,
+        shouldAbort: { aborted },
+        headerReady: { false },
+        rowStillValid: { true },
+        selectInitial: {
+            aborted = true
+            return SwitchChatAttemptResult(rowSelectError: 0, tableSelectError: 0)
+        },
+        selectFallback: { _ in
+            fallbackCalls += 1
+            return (.retrySelect, SwitchChatAttemptResult())
+        }
+    )
+    try expect(
+        !midTakeover.succeeded && midTakeover.outcome == "takeover" && midTakeover.attempts == 1 && fallbackCalls == 0,
+        "takeover during attempt 1 must never run fallback"
+    )
+}
+
+runTest("minimizedRestoreRejectsAmbiguousOrChangedWindowState") {
+    for state: Bool? in [nil, true] {
+        var actions: [String] = []
+        let ok = StealthGuard.restoreBeforeHiding(
+            hiddenWhileSafelyMinimized: { state },
+            clearHidden: { actions.append("clear") },
+            restore: { actions.append("restore"); return true },
+            prepareFocus: { actions.append("focus") },
+            hide: { actions.append("hide") }
+        )
+        try expect(!ok && actions == (state == nil ? [] : ["clear"]), "skip restore on unreadable or still hidden app")
+    }
+    var valid = true
+    var restored = false
+    let ok = StealthGuard.restoreBeforeHiding(
+        hiddenWhileSafelyMinimized: { valid ? true : nil },
+        clearHidden: { valid = false },
+        restore: { restored = true; return true },
+        prepareFocus: { restored = true },
+        hide: {}
+    )
+    try expect(!ok && !restored, "validate minimized window again after clearing hidden state")
+}
+
+runTest("minimizedRestoreDoesNotHideBeforeReadback") {
+    var hidden = false
+    let ok = StealthGuard.restoreBeforeHiding(
+        hiddenWhileSafelyMinimized: { false },
+        clearHidden: { hidden = true },
+        restore: { false },
+        prepareFocus: { hidden = true },
+        hide: { hidden = true }
+    )
+    try expect(!ok && !hidden, "an unconfirmed restore must not focus or hide a window")
+}
+
+runTest("shouldReMinimizeOnStopSkipsDockWhenKeepingHidden") {
+    try expect(
+        !WeComDriver.shouldReMinimizeOnStop(wasPreviouslyMinimized: true, hideEnabled: true, keepHiddenAfter: true),
+        "when keeping WeCom hidden after login, keep it hidden instead of re-minimizing to Dock"
+    )
+    try expect(
+        WeComDriver.shouldReMinimizeOnStop(wasPreviouslyMinimized: true, hideEnabled: true, keepHiddenAfter: false),
+        "restore minimized Dock state when keepHiddenAfter is disabled"
+    )
+    try expect(
+        !WeComDriver.shouldReMinimizeOnStop(wasPreviouslyMinimized: false, hideEnabled: true, keepHiddenAfter: false) &&
+        !WeComDriver.shouldReMinimizeOnStop(wasPreviouslyMinimized: true, hideEnabled: false, keepHiddenAfter: false),
+        "never re-minimize unless previously minimized with hiding enabled"
+    )
+}
+
+runTest("menuHideOnlyAfterTwoUnsuccessfulRequests") {
+    var cycle = WindowHideCycle()
+    let start = ContinuousClock.now
+    let deadline = start + .milliseconds(900)
+    let windows: [CGSize?] = [CGSize(width: 1710, height: 975)]
+    func recover(_ ms: Int, _ sample: [CGSize?]?) -> Bool {
+        cycle.requestMenuRecovery(windows: sample, deadline: deadline, now: start + .milliseconds(ms))
+    }
+    try expect(cycle.request(visible: true, now: start), "first request")
+    try expect(!recover(300, windows), "never replace the ordinary retry")
+    try expect(cycle.request(visible: true, now: start + .milliseconds(325)), "AppKit retry")
+    try expect(!recover(500, windows), "give the retry time to take effect")
+    try expect(!recover(600, nil) && !recover(610, []) && !recover(620, [nil]), "unknown or absent windows must not trigger a menu action")
+    try expect(recover(630, windows) && !recover(800, windows), "try the verified command once")
+    try expect(!cycle.request(visible: true, now: deadline), "menu recovery cannot restart the hide loop")
+    _ = cycle.request(visible: false, now: deadline)
+    _ = cycle.request(visible: true, now: deadline + .milliseconds(10))
+    _ = cycle.request(visible: true, now: deadline + .milliseconds(310))
+    try expect(!cycle.requestMenuRecovery(windows: windows, deadline: deadline + .milliseconds(900),
+                                          now: deadline + .milliseconds(600)), "no second menu action before writing")
+}
+
+runTest("menuHideCancelledOnClearOrDeadline") {
+    let start = ContinuousClock.now
+    let deadline = start + .milliseconds(900)
+    for cleared in [false, true] {
+        var cycle = WindowHideCycle()
+        _ = cycle.request(visible: true, now: start)
+        _ = cycle.request(visible: true, now: start + .milliseconds(300))
+        if cleared { _ = cycle.request(visible: false, now: start + .milliseconds(400)) }
+        let now = cleared ? start + .milliseconds(600) : deadline
+        try expect(!cycle.requestMenuRecovery(windows: [CGSize(width: 100, height: 100)], deadline: deadline, now: now),
+                   "a new appearance or an expired wait must not inherit a pending recovery")
+    }
+}
+
+runTest("hideCommandRejectsOtherAppsAndModifiedShortcuts") {
+    func matches(_ title: String, _ key: String? = "H", _ modifiers: Int? = 0) -> Bool {
+        StealthGuard.matchesHideCommand(title: title, appName: "企业微信", key: key, modifiers: modifiers)
+    }
+    try expect(matches("隐藏企业微信") && matches("Hide 企业微信", "h"), "exact app hide command")
+    try expect(!matches("隐藏其他", "H", 2) && !matches("隐藏其他") && !matches("显示全部"), "never hide others or show apps")
+    try expect(!matches("隐藏企业微信", "H", 2) && !matches("隐藏企业微信", "H", nil) &&
+               !matches("隐藏企业微信", nil) && !matches("隐藏企业微信", "Q"), "require unmodified Command-H")
+}
+
+runTest("windowCoverageIsDiagnosticOnly") {
+    func window(_ pid: Int32, width: Double = 1710, alpha: Double = 1) -> [String: Any] {
+        [kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: 0, kCGWindowAlpha as String: alpha,
+         kCGWindowBounds as String: ["X": 0.0, "Y": 38.0, "Width": width, "Height": 975.0]]
+    }
+    let main = window(42), browser = window(99)
+    try expect(StealthGuard.frameCoverage(in: [browser, main], for: 42) == "contained", "covering window above")
+    for list in [[main, browser], [window(99, width: 850), main], [window(99, alpha: 0.5), main]] {
+        try expect(StealthGuard.frameCoverage(in: list, for: 42) == "notContained", "order, size and opacity matter")
+    }
+    try expect(StealthGuard.frameCoverage(in: nil, for: 42) == "unknown" &&
+               StealthGuard.frameCoverage(in: [browser], for: 42) == "absent", "failed query is distinct from no window")
+    try expect(StealthGuard.visibleWindows(in: [browser, main], for: 42)?.count == 1, "coverage alone cannot authorize sending")
+}
+
+runTest("windowVisibilityRejectsUnknownAndIgnoresOnlyInvisibleSurfaces") {
+    let pid: Int32 = 42
+    let base: [String: Any] = [kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: 0]
+    func window(_ props: [String: Any]) -> [String: Any] { base.merging(props) { _, new in new } }
+    let visible = window([kCGWindowBounds as String: ["Width": 480.0, "Height": 500.0]])
+    let ignored = [window([kCGWindowAlpha as String: 0.0]),
+                   window([kCGWindowBounds as String: ["Width": 0.0, "Height": 10.0]]),
+                   window([kCGWindowOwnerPID as String: Int32(77)]), window([kCGWindowLayer as String: 3])]
+    try expect(StealthGuard.visibleWindows(in: nil, for: pid) == nil, "a failed window query is not a clear screen")
+    try expect(StealthGuard.visibleWindows(in: ignored, for: pid)?.isEmpty == true, "irrelevant windows must not block")
+    let sizes = StealthGuard.visibleWindows(in: ignored + [visible, base], for: pid)
+    try expect(sizes == [CGSize(width: 480, height: 500), nil], "keep visible auxiliary windows and missing bounds")
 }
 
 runTest("focusRequiresMainWindowBeforeEditor") {
@@ -753,6 +1754,16 @@ runTest("focusRecoversIgnoredWindowAndEditorRequestsOnce") {
     try expect(ok && windows == 2 && editors == 2, "recover an ignored focus request before any write")
 }
 
+runTest("focusStopsBeforeRetryOnTakeover") {
+    var attempts = 0, editorRequests = 0
+    let ok = WeComDriver.establishInputFocus(
+        windowReady: { false }, selectMain: { attempts += 1 },
+        editorReady: { false }, selectEditor: { editorRequests += 1 }, timeout: 0,
+        shouldAbort: { attempts > 0 }
+    )
+    try expect(!ok && attempts == 1 && editorRequests == 0, "takeover prevents any retry or editor focus")
+}
+
 runTest("focusStopsIfWindowChangesWhileEditorSettles") {
     var active = true, editors = 0
     let ok = WeComDriver.establishInputFocus(
@@ -778,6 +1789,22 @@ runTest("returnEventsHaveNoShortcutModifiers") {
     try expect(down.flags.isEmpty && up.flags.isEmpty, "do not inherit held screenshot hotkey modifiers")
     try expect(down.type == .keyDown && up.type == .keyUp, "expected one Return pair")
     try expect([down, up].allSatisfy { $0.getIntegerValueField(.keyboardEventKeycode) == 36 }, "wrong key")
+}
+
+runTest("takeoverAfterWriteKeepsDraftWarning") {
+    let mock = MockWeComBackend()
+    mock.onWriteCompose = { [weak mock] in
+        mock?.simulatedTakeoverReason = .composeChanged
+        throw WeComDriverError.userTakeover(stage: "写入后", reason: UserTakeoverReason.composeChanged.rawValue, wroteLink: true,
+                                            sent: false, confirmAttempted: false, confirmed: false)
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+        throw AssertionFailure(description: "must stop on takeover inside the write")
+    } catch WeComDriverError.userTakeover(_, _, let wrote, let sent, _, _) {
+        try expect(wrote && !sent && mock.returnCount == 0 && mock.restoreCount == 0,
+                   "a link may remain in the editor even when verification was interrupted")
+    }
 }
 
 runTest("flowEngineMissingFocusNeverPostsReturn") {
@@ -846,6 +1873,123 @@ runTest("flowEngineSingleSubmitNoResend") {
     }
 }
 
+runTest("crossSpaceWindowCreationWhileListIsEmpty") {
+    var lookup = ConfirmWindowLookup(listed: [1, 2], direct: [1, 3], chat: 1)!
+    let result = lookup.candidates(listed: [], direct: [4, 4], created: [2, 3, 4, 4])
+    try expect(result == [4], "exclude pre-existing list and focus windows, deduplicate created window")
+    try expect(lookup.candidates(listed: [], direct: [], created: []) == [4], "retain new window across AX gaps")
+}
+
+runTest("crossSpaceNeverUseFocusAloneAsProof") {
+    var lookup = ConfirmWindowLookup(listed: [], direct: [1], chat: 1)!
+    try expect(lookup.candidates(listed: [], direct: [9], created: []).isEmpty, "focus could be an old page")
+    try expect(lookup.candidates(listed: [1, 9], direct: [9], created: []).isEmpty, "incomplete baseline needs creation evidence")
+    try expect(lookup.candidates(listed: [], direct: [4], created: [4]) == [4], "creation can recover incomplete baseline")
+    try expect(ConfirmWindowLookup(listed: [2], direct: [2], chat: 1) == nil, "unverified chat must stop")
+}
+
+runTest("crossSpaceRetainListedWindowAndDetectSecond") {
+    var lookup = ConfirmWindowLookup(listed: [1], direct: [1], chat: 1)!
+    try expect(lookup.candidates(listed: [1, 5], direct: [], created: []) == [5], "ordinary list path")
+    try expect(lookup.candidates(listed: [], direct: [5], created: []) == [5], "same window via direct path")
+    let both = lookup.candidates(listed: [], direct: [6], created: [6])
+    try expect(Set(both) == [5, 6], "never discard the first candidate for a newer one")
+}
+
+runTest("confirmationCompletionRequiresEvidence") {
+    try expect(!WeComDriver.windowWasDestroyed(.cannotComplete), "an AX timeout is not a receipt")
+    try expect(!WeComDriver.windowWasDestroyed(.noValue), "missing attributes are not a receipt")
+    try expect(!WeComDriver.windowWasDestroyed(.success), "an existing window is not a receipt")
+    try expect(WeComDriver.windowWasDestroyed(.invalidUIElement), "a destroyed window invalidates its handle")
+}
+
+runTest("crossSpaceMissingButtonIsNotAReceipt") {
+    func completed(_ url: String, _ text: String, loaded: Bool = true) -> Bool {
+        let snapshot = ConfirmPageSnapshot(url: url, webAreaDescription: "", isLoaded: loaded,
+                                           staticTexts: [text], buttonTitles: [])
+        return WeComDriver.hasConfirmationReceipt(snapshot, trustedHosts: ["example.invalid"])
+    }
+    let url = "https://example.invalid/confirm"
+    try expect(!completed(url, "内部系统登录确认"), "a missing button alone does not prove completion")
+    try expect(!completed(url, "登录成功", loaded: false), "unfinished navigation")
+    try expect(!completed("https://other.invalid/", "登录成功"), "foreign page")
+    try expect(completed(url, "登录成功"), "loaded trusted receipt")
+}
+
+runTest("confirmationReadStatesDoNotExposePageData") {
+    func state(_ url: String, loaded: Bool, texts: [String] = ["Private prompt"], buttons: [String]) -> ConfirmReadState {
+        let page = ConfirmPageSnapshot(url: url, webAreaDescription: "private data", isLoaded: loaded,
+                                       staticTexts: texts, buttonTitles: buttons)
+        return .classify(page, verdict: ConfirmPageParser.evaluate(page))
+    }
+    let confirmURL = "https://open.work.weixin.qq.com/wwopen/sso/confirm"
+    try expect(state("about:blank", loaded: false, buttons: []) == .redirecting, "redirect")
+    try expect(state(validTestURL, loaded: false, buttons: ["确认"]) == .notLoaded, "unloaded")
+    try expect(state(validTestURL, loaded: true, buttons: []) == .noButton, "no button")
+    try expect(state(validTestURL, loaded: true, buttons: ["确认"]) == .checking, "non-confirm path with generic prompt must not be ready")
+    let readyState = state(confirmURL, loaded: true, texts: ["门户登录确认"], buttons: ["确认"])
+    try expect(readyState == .ready, "ready")
+    try expect(!readyState.rawValue.contains("private data") && !readyState.rawValue.contains("Private prompt") && !readyState.rawValue.contains("门户登录确认"), "read state must not expose page data")
+    try expect(state(validTestURL, loaded: true, buttons: ["确认", "登录"]) == .checking, "ambiguous")
+    try expect(state("https://untrusted.invalid/", loaded: true, buttons: ["确认"]) == .checking, "untrusted")
+}
+
+let pendingPage = ConfirmWindowCandidate(id: "win-1", verdict: .loading, hasLoginButton: false)
+
+runTest("confirmationFinalReadAtDeadline") {
+    let mock = MockWeComBackend()
+    let report = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock,
+                                             confirmPollTimeout: 0)
+    try expect(report.confirmed && mock.pollCount == 1 && mock.confirmPressCount == 1,
+               "even an expired wait budget must perform one last read")
+}
+
+runTest("confirmationDelayedControlsNeverResend") {
+    let mock = MockWeComBackend()
+    mock.pendingPolls = [[], [pendingPage], [], [pendingPage]]
+    let report = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+    try expect(report.confirmed && mock.returnCount == 1 && mock.linkPressCount == 1 &&
+               mock.confirmPressCount == 1, "delayed controls must not cause a resend or reopen")
+}
+
+runTest("confirmationReplacedWindowStops") {
+    let mock = MockWeComBackend()
+    mock.pendingPolls = [[pendingPage], []]
+    mock.confirmCandidates = [.init(id: "other", verdict: .valid(systemPrompt: "Other"), hasLoginButton: true)]
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+        throw AssertionFailure(description: "must not switch to another page")
+    } catch WeComDriverError.ambiguousConfirmWindow(2) {
+        try expect(mock.confirmPressCount == 0 && mock.closeCount == 0, "leave both windows untouched")
+    }
+}
+
+runTest("confirmationTimeoutDoesNotResubmit") {
+    let mock = MockWeComBackend()
+    mock.confirmCandidates = [pendingPage]
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock,
+                                       confirmPollTimeout: 0.02)
+        throw AssertionFailure(description: "must time out")
+    } catch WeComDriverError.confirmWindowTimeout(let detail) {
+        try expect(detail != "页面未在超时前就绪" && !detail.isEmpty, "timeout should identify the pending stage")
+        try expect(mock.returnCount == 1 && mock.linkPressCount == 1 && mock.confirmPressCount == 0 &&
+                   mock.closeCount == 1 && mock.restoreCount == 1, "no retry, close tracked window on timeout")
+    }
+
+    let mockKeepOpen = MockWeComBackend()
+    mockKeepOpen.confirmCandidates = [pendingPage]
+    var keepOpts = LoginOptions()
+    keepOpts.closeConfirmWindow = false
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: keepOpts, backend: mockKeepOpen,
+                                       confirmPollTimeout: 0.02)
+        throw AssertionFailure(description: "must time out")
+    } catch WeComDriverError.confirmWindowTimeout {
+        try expect(mockKeepOpen.closeCount == 0 && mockKeepOpen.restoreCount == 1, "respect closeConfirmWindow=false on timeout")
+    }
+}
+
 runTest("flowEngineMultipleConfirmWindowsNoClickNoClose") {
     let mock = MockWeComBackend()
     mock.confirmCandidates = [
@@ -869,7 +2013,7 @@ runTest("flowEngineConfirmFailureAndTimeoutNeverReportSuccess") {
         throw AssertionFailure(description: "Expected confirmSubmitFailed")
     } catch let err as WeComDriverError {
         try expect(err == .confirmSubmitFailed("登录失败"), "unexpected error: \(err)")
-        try expect(mockFail.closeCount == 0, "must keep window open on failure")
+        try expect(mockFail.closeCount == 1, "should close tracked window on failure")
     }
 
     let mockTimeout = MockWeComBackend()
@@ -879,7 +2023,42 @@ runTest("flowEngineConfirmFailureAndTimeoutNeverReportSuccess") {
         throw AssertionFailure(description: "Expected confirmResultUnknown")
     } catch let err as WeComDriverError {
         try expect(err == .confirmResultUnknown, "unexpected error: \(err)")
-        try expect(mockTimeout.closeCount == 0, "must keep window open on timeout")
+        try expect(mockTimeout.closeCount == 1, "should close tracked window on timeout")
+    }
+}
+
+runTest("flowEngineRejectedConfirmPageClosesTrackedWindow") {
+    let mockErr = MockWeComBackend()
+    mockErr.confirmCandidates = [ConfirmWindowCandidate(id: "w-err", verdict: .errorPage(message: "二维码已过期"), hasLoginButton: false)]
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mockErr)
+        throw AssertionFailure(description: "Expected confirmPageRejected for errorPage")
+    } catch WeComDriverError.confirmPageRejected {
+        try expect(mockErr.confirmPressCount == 0 && mockErr.closeCount == 1 && mockErr.restoreCount == 1,
+                   "errorPage must close tracked window and restore chat without clicking")
+    }
+
+    let mockUnrec = MockWeComBackend()
+    mockUnrec.confirmCandidates = [ConfirmWindowCandidate(id: "w-unrec", verdict: .unrecognized(reason: "Unexpected path"), hasLoginButton: false)]
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mockUnrec,
+                                        confirmPollTimeout: 0.2, unrecognizedGracePeriod: 0.01)
+        throw AssertionFailure(description: "Expected confirmPageRejected for unrecognized")
+    } catch WeComDriverError.confirmPageRejected {
+        try expect(mockUnrec.confirmPressCount == 0 && mockUnrec.closeCount == 1 && mockUnrec.restoreCount == 1,
+                   "unrecognized past grace period must close tracked window and restore chat without clicking")
+    }
+
+    let mockKeepOpen = MockWeComBackend()
+    mockKeepOpen.confirmCandidates = [ConfirmWindowCandidate(id: "w-err", verdict: .errorPage(message: "二维码已过期"), hasLoginButton: false)]
+    var keepOpts = LoginOptions()
+    keepOpts.closeConfirmWindow = false
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: keepOpts, backend: mockKeepOpen)
+        throw AssertionFailure(description: "Expected confirmPageRejected")
+    } catch WeComDriverError.confirmPageRejected {
+        try expect(mockKeepOpen.closeCount == 0 && mockKeepOpen.restoreCount == 1,
+                   "closeConfirmWindow=false must keep rejected window open")
     }
 }
 
@@ -900,55 +2079,14 @@ runTest("flowEngineRestoreCalledOnceAndRespectsUserSwitch") {
 
     let mockUserTookOver = MockWeComBackend()
     mockUserTookOver.simulateUserSwitchedChatDuringRun = true
-    _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mockUserTookOver)
-    try expect(mockUserTookOver.restoreCount == 0, "must not override user's chat switch, got \(mockUserTookOver.restoreCount)")
+    let takeoverRep = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mockUserTookOver)
+    try expect(takeoverRep.confirmed && !takeoverRep.closedWindow && !takeoverRep.restoredChat && takeoverRep.takeoverDetected,
+               "post-confirm user switch must report takeover without closing or restoring")
+    try expect(mockUserTookOver.closeCount == 0 && mockUserTookOver.restoreCount == 0 && mockUserTookOver.markedTakeoverReasons == [.chatSwitched],
+               "must not close window or restore chat after user's chat switch, close=\(mockUserTookOver.closeCount) restore=\(mockUserTookOver.restoreCount)")
 }
 
 runTest("selectionRouterClassification") {
-    func makeQRImage(_ payloads: [String]) throws -> CGImage {
-        let pad = 40
-        let gap = 50
-        var qrs: [CGImage] = []
-        let ciContext = CIContext()
-        for p in payloads {
-            guard let filter = CIFilter(name: "CIQRCodeGenerator") else {
-                throw AssertionFailure(description: "CIQRCodeGenerator unavailable")
-            }
-            filter.setValue(p.data(using: .utf8), forKey: "inputMessage")
-            filter.setValue("M", forKey: "inputCorrectionLevel")
-            guard let out = filter.outputImage else { throw AssertionFailure(description: "no outputImage") }
-            let scaled = out.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-            guard let cg = ciContext.createCGImage(scaled, from: scaled.extent) else {
-                throw AssertionFailure(description: "createCGImage failed")
-            }
-            qrs.append(cg)
-        }
-
-        let totalW = max(200, pad * 2 + qrs.reduce(0) { $0 + $1.width } + max(0, qrs.count - 1) * gap)
-        let totalH = max(200, pad * 2 + (qrs.map(\.height).max() ?? 100))
-        guard let ctx = CGContext(
-            data: nil,
-            width: totalW,
-            height: totalH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            throw AssertionFailure(description: "CGContext failed")
-        }
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
-        ctx.interpolationQuality = .none
-        var curX = pad
-        for cg in qrs {
-            ctx.draw(cg, in: CGRect(x: curX, y: pad, width: cg.width, height: cg.height))
-            curX += cg.width + gap
-        }
-        guard let img = ctx.makeImage() else { throw AssertionFailure(description: "makeImage failed") }
-        return img
-    }
-
     let allowed: Set<String> = ["open.work.weixin.qq.com"]
     let loginImg = try makeQRImage(["https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=ROUTE_KEY_1"])
     try expect(
@@ -1163,6 +2301,1323 @@ runTest("trafficLightLogicInterceptionBoundaries") {
         ),
         "Option-click escape hatch must not be intercepted"
     )
+}
+
+runTest("trafficLightWindowSnapshotAndZOrder") {
+    let winFrame = CGRect(x: 454, y: 151, width: 1060, height: 640)
+    let closeFrame = CGRect(x: 460, y: 156, width: 12, height: 14)
+    let minFrame = CGRect(x: 478, y: 156, width: 12, height: 14)
+
+    let mainSnapshot = TrafficLightLogic.WindowSnapshot(
+        pid: 1234,
+        windowTitle: "企业微信",
+        isMinimized: false,
+        childCount: 4,
+        windowFrame: winFrame,
+        closeButtonFrame: closeFrame,
+        minimizeButtonFrame: minFrame
+    )
+    try expect(
+        mainSnapshot.shouldIntercept(clickPoint: CGPoint(x: 466, y: 163), optionKeyHeld: false),
+        "snapshot should intercept red close button"
+    )
+    try expect(
+        mainSnapshot.shouldIntercept(clickPoint: CGPoint(x: 484, y: 163), optionKeyHeld: false),
+        "snapshot should intercept yellow minimize button"
+    )
+    try expect(
+        !mainSnapshot.shouldIntercept(clickPoint: CGPoint(x: 700, y: 400), optionKeyHeld: false),
+        "snapshot must not intercept clicks outside top-left strip"
+    )
+    try expect(
+        !mainSnapshot.shouldIntercept(clickPoint: CGPoint(x: 466, y: 163), optionKeyHeld: true),
+        "snapshot must honor Option-click escape hatch"
+    )
+
+    let subSnapshot = TrafficLightLogic.WindowSnapshot(
+        pid: 1234,
+        windowTitle: "扫码认证",
+        isMinimized: false,
+        childCount: 4,
+        windowFrame: winFrame,
+        closeButtonFrame: closeFrame,
+        minimizeButtonFrame: minFrame
+    )
+    try expect(
+        !subSnapshot.shouldIntercept(clickPoint: CGPoint(x: 466, y: 163), optionKeyHeld: false),
+        "non-main window snapshot must not intercept"
+    )
+
+    let closeCenter = CGPoint(x: 466, y: 163)
+    let overlayEntry = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 99, layer: 25, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    )
+    let transparentEntry = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 88, layer: 0, alpha: 0.0, bounds: winFrame
+    )
+    let mainEntry = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234, layer: 0, alpha: 1.0, bounds: winFrame
+    )
+    let roundedEntry = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234,
+        layer: 0,
+        alpha: 1.0,
+        bounds: CGRect(x: 455, y: 150, width: 1061, height: 639)
+    )
+    let shiftedEntry = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234,
+        layer: 0,
+        alpha: 1.0,
+        bounds: CGRect(x: 458, y: 151, width: 1060, height: 640)
+    )
+    let pinEntry = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 5678, layer: 3, alpha: 1.0, bounds: CGRect(x: 400, y: 100, width: 200, height: 200)
+    )
+    let subWinEntry = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234, layer: 0, alpha: 1.0, bounds: CGRect(x: 420, y: 120, width: 420, height: 500)
+    )
+
+    try expect(
+        TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [overlayEntry, transparentEntry, mainEntry],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame
+        ),
+        "should match main window ignoring high-layer and transparent overlays"
+    )
+    try expect(
+        TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [roundedEntry],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame,
+            tolerance: 2.0
+        ),
+        "should tolerate 1-2pt frame rounding"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [shiftedEntry],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame,
+            tolerance: 2.0
+        ),
+        "should reject frames shifted more than tolerance"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [pinEntry, mainEntry],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame
+        ),
+        "should reject click occluded by floating pin panel"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [subWinEntry, mainEntry],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame
+        ),
+        "should reject click occluded by WeCom sub-window"
+    )
+
+    try expect(
+        TrafficLightLogic.topmostAppWindowBounds(
+            windows: [overlayEntry, transparentEntry, mainEntry],
+            clickPoint: closeCenter,
+            ownerPID: 1234
+        ) == winFrame,
+        "topmostAppWindowBounds should return main window frame"
+    )
+    try expect(
+        TrafficLightLogic.topmostAppWindowBounds(
+            windows: [pinEntry, mainEntry],
+            clickPoint: closeCenter,
+            ownerPID: 1234
+        ) == nil,
+        "topmostAppWindowBounds should return nil when occluded by another app"
+    )
+}
+
+runTest("trafficLightMainWindowCandidateRules") {
+    try expect(
+        TrafficLightLogic.isMainWindowCandidate(
+            title: "企业微信",
+            subrole: "AXStandardWindow",
+            isMinimized: false,
+            isModal: false,
+            hasMinimizeButton: true
+        ),
+        "standard WeCom main window should pass"
+    )
+    try expect(
+        TrafficLightLogic.isMainWindowCandidate(
+            title: "企业微信",
+            subrole: "AXDialog",
+            isMinimized: false,
+            isModal: false,
+            hasMinimizeButton: true
+        ),
+        "non-modal AXDialog main window with minimize button (WeCom 5.x transition state) should pass"
+    )
+    try expect(
+        !TrafficLightLogic.isMainWindowCandidate(
+            title: "企业微信",
+            subrole: "AXDialog",
+            isMinimized: false,
+            isModal: false,
+            hasMinimizeButton: false
+        ),
+        "close-only AXDialog popup must be rejected"
+    )
+    try expect(
+        !TrafficLightLogic.isMainWindowCandidate(
+            title: "企业微信",
+            subrole: "AXDialog",
+            isMinimized: false,
+            isModal: true,
+            hasMinimizeButton: true
+        ),
+        "modal AXDialog must be rejected"
+    )
+    try expect(
+        !TrafficLightLogic.isMainWindowCandidate(
+            title: "企业微信",
+            subrole: "AXSheet",
+            isMinimized: false,
+            isModal: false,
+            hasMinimizeButton: true
+        ) && !TrafficLightLogic.isMainWindowCandidate(
+            title: "扫码认证",
+            subrole: "AXStandardWindow",
+            isMinimized: false,
+            isModal: false,
+            hasMinimizeButton: true
+        ) && !TrafficLightLogic.isMainWindowCandidate(
+            title: "企业微信",
+            subrole: "AXStandardWindow",
+            isMinimized: true,
+            isModal: false,
+            hasMinimizeButton: true
+        ),
+        "sheets, non-main titles, and minimized windows must be rejected"
+    )
+}
+
+runTest("trafficLightFullDisplayWatermarkOverlayIgnoredWithoutWeakeningOcclusion") {
+    let display = CGRect(x: 0, y: 0, width: 1710, height: 1112)
+    let secondDisplay = CGRect(x: 1710, y: 0, width: 1920, height: 1080)
+    let mainFrame = CGRect(x: 0, y: 38, width: 1710, height: 976)
+    let minCenter = CGPoint(x: 30, y: 50)
+    let selfPID: pid_t = 9999
+
+    let mainWin = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234, layer: 0, alpha: 1.0, bounds: mainFrame, windowID: 10998, title: nil
+    )
+    let yunshuWatermark = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 745, layer: 7, alpha: 1.0, bounds: display, windowID: 12055, title: nil
+    )
+    let spanningWatermark = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 745, layer: 7, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 3630, height: 1112), windowID: 12056, title: ""
+    )
+    let floatingPin = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 5678, layer: 3, alpha: 1.0, bounds: CGRect(x: 0, y: 20, width: 200, height: 200), windowID: 200, title: ""
+    )
+    let selfFullOverlay = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: selfPID, layer: 3, alpha: 1.0, bounds: display, windowID: 201, title: ""
+    )
+    let weComOwnFloatingOverlay = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234, layer: 7, alpha: 1.0, bounds: display, windowID: 202, title: nil
+    )
+    let titledFullOverlay = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 745, layer: 7, alpha: 1.0, bounds: display, windowID: 203, title: "HUD"
+    )
+    let frontNormalApp = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 90281, layer: 0, alpha: 1.0, bounds: CGRect(x: 0, y: 38, width: 1710, height: 975), windowID: 6736, title: nil
+    )
+
+    try expect(
+        TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [yunshuWatermark, mainWin],
+            clickPoint: minCenter,
+            expectedPID: 1234,
+            expectedFrame: mainFrame,
+            expectedWindowID: 10998,
+            requireUniqueWindowID: true,
+            selfPID: selfPID,
+            displayBounds: [display]
+        ),
+        "full-display untitled click-through watermark at layer 7 must not block WeCom traffic light"
+    )
+    try expect(
+        TrafficLightLogic.topmostAppWindowBounds(
+            windows: [yunshuWatermark, mainWin],
+            clickPoint: minCenter,
+            ownerPID: 1234,
+            selfPID: selfPID,
+            displayBounds: [display]
+        ) == mainFrame,
+        "topmostAppWindowBounds should also ignore full-display watermark overlay"
+    )
+    try expect(
+        TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [spanningWatermark, mainWin],
+            clickPoint: minCenter,
+            expectedPID: 1234,
+            expectedFrame: mainFrame,
+            expectedWindowID: 10998,
+            requireUniqueWindowID: true,
+            selfPID: selfPID,
+            displayBounds: [display, secondDisplay]
+        ),
+        "multi-display spanning watermark should also be ignored"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [floatingPin, mainWin],
+            clickPoint: minCenter,
+            expectedPID: 1234,
+            expectedFrame: mainFrame,
+            expectedWindowID: 10998,
+            requireUniqueWindowID: true,
+            selfPID: selfPID,
+            displayBounds: [display]
+        ),
+        "smaller floating pin panel must still block"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [selfFullOverlay, mainWin],
+            clickPoint: minCenter,
+            expectedPID: 1234,
+            expectedFrame: mainFrame,
+            expectedWindowID: 10998,
+            requireUniqueWindowID: true,
+            selfPID: selfPID,
+            displayBounds: [display]
+        ),
+        "our own app full-display overlay must never be bypassed"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [weComOwnFloatingOverlay, mainWin],
+            clickPoint: minCenter,
+            expectedPID: 1234,
+            expectedFrame: mainFrame,
+            expectedWindowID: 10998,
+            requireUniqueWindowID: true,
+            selfPID: selfPID,
+            displayBounds: [display]
+        ),
+        "WeCom's own floating overlay must still block"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [titledFullOverlay, mainWin],
+            clickPoint: minCenter,
+            expectedPID: 1234,
+            expectedFrame: mainFrame,
+            expectedWindowID: 10998,
+            requireUniqueWindowID: true,
+            selfPID: selfPID,
+            displayBounds: [display]
+        ),
+        "titled floating overlay must still block"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [yunshuWatermark, frontNormalApp, mainWin],
+            clickPoint: minCenter,
+            expectedPID: 1234,
+            expectedFrame: mainFrame,
+            expectedWindowID: 10998,
+            requireUniqueWindowID: true,
+            selfPID: selfPID,
+            displayBounds: [display]
+        ),
+        "normal layer-0 app in front of WeCom under watermark must still block"
+    )
+}
+
+runTest("bubbleTimeoutDiagnosticsPrivacyAndTrigger") {
+    let secretURL = "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=SECRET_TOKEN_987654"
+    let secretDraft = "机密草稿X"
+
+    try expect(
+        BubbleTimeoutDiagnostics.classifyCompose(rawText: nil, attachmentCount: 0, expectedURL: secretURL) == "missing",
+        "nil compose text should classify as missing"
+    )
+    try expect(
+        BubbleTimeoutDiagnostics.classifyCompose(rawText: "  \n ", attachmentCount: 0, expectedURL: secretURL) == "empty",
+        "whitespace compose text should classify as empty"
+    )
+    try expect(
+        BubbleTimeoutDiagnostics.classifyCompose(rawText: secretURL, attachmentCount: 0, expectedURL: secretURL) == "stillTargetURL",
+        "unchanged target URL should classify as stillTargetURL"
+    )
+    try expect(
+        BubbleTimeoutDiagnostics.classifyCompose(rawText: "", attachmentCount: 1, expectedURL: secretURL) == "attachments(count=1)",
+        "empty text with attachment should report attachment count"
+    )
+    let draftClass = BubbleTimeoutDiagnostics.classifyCompose(rawText: secretDraft, attachmentCount: 0, expectedURL: secretURL)
+    try expect(draftClass == "otherText(len=5,att=0)", "unexpected draft classification: \(draftClass)")
+    try expect(!draftClass.contains(secretDraft), "classification must never leak draft text")
+
+    let line = BubbleTimeoutDiagnostics.formatLogLine(
+        polls: 42,
+        composeState: draftClass,
+        headerMatch: true,
+        hasMsgTable: true,
+        rowsPre: 26,
+        rowsNow: 27,
+        scrollY: 1.0,
+        preMatches: 0,
+        tailMatches: 0,
+        tailLinks: 1,
+        tailSameHostLinks: 1,
+        lastRowRoles: ["AXRow", "AXCell", "AXStaticText"],
+        weComFront: false,
+        axHidden: true
+    )
+    try expect(
+        line == "polls=42 compose=otherText(len=5,att=0) headerMatch=true msgTable=found rowsPre=26 rowsNow=27 scrollY=1.00 preMatches=0 tailMatches=0 tailLinks=1 tailSameHostLinks=1 lastRowRoles=AXRow,AXCell,AXStaticText weComFront=false axHidden=true",
+        "unexpected log line format: \(line)"
+    )
+    try expect(!line.contains("SECRET_TOKEN") && !line.contains(secretDraft), "log line must not contain sensitive text")
+
+    let emptyLine = BubbleTimeoutDiagnostics.formatLogLine(
+        polls: 0,
+        composeState: "missing",
+        headerMatch: false,
+        hasMsgTable: false,
+        rowsPre: nil,
+        rowsNow: nil,
+        scrollY: nil,
+        preMatches: 0,
+        tailMatches: 0,
+        tailLinks: 0,
+        tailSameHostLinks: 0,
+        lastRowRoles: [],
+        weComFront: false,
+        axHidden: nil
+    )
+    try expect(
+        emptyLine.contains("rowsPre=-1 rowsNow=-1 scrollY=none") && emptyLine.contains("lastRowRoles=none") &&
+            emptyLine.hasSuffix("axHidden=unknown"),
+        "nil/empty diagnostic fields should format cleanly: \(emptyLine)"
+    )
+
+    let failMock = MockWeComBackend()
+    failMock.linkAppearsAfterReturn = false
+    var threwExpected = false
+    do {
+        _ = try WeComFlowEngine.execute(
+            url: secretURL,
+            options: LoginOptions(),
+            backend: failMock,
+            messageWaitTimeout: 0.03
+        )
+    } catch let err as WeComDriverError {
+        threwExpected = (err == .messageNotDetected)
+    }
+    try expect(threwExpected, "expected messageNotDetected on timeout")
+    try expect(failMock.bubbleDiagCount == 1, "expected exactly 1 diagnostic call on timeout, got \(failMock.bubbleDiagCount)")
+
+    let okMock = MockWeComBackend()
+    okMock.linkAppearsAfterReturn = true
+    _ = try WeComFlowEngine.execute(
+        url: secretURL,
+        options: LoginOptions(),
+        backend: okMock,
+        messageWaitTimeout: 0.1
+    )
+    try expect(okMock.bubbleDiagCount == 0, "diagnostic hook must not run on success")
+}
+
+runTest("trafficLightRefreshThrottleBackoffAndCooldown") {
+    var throttle = TrafficLightLogic.RefreshThrottle()
+    let t0 = ContinuousClock.now
+
+    try expect(throttle.shouldAllow(now: t0), "initial refresh must be allowed")
+
+    throttle.recordResult(succeeded: true, now: t0)
+    try expect(!throttle.shouldAllow(now: t0 + .milliseconds(100)), "must throttle rapid refresh after success")
+    try expect(throttle.shouldAllow(now: t0 + .milliseconds(300)), "must allow refresh after min interval")
+    try expect(throttle.shouldAllow(force: true, now: t0 + .milliseconds(10)), "force must bypass throttle")
+
+    let t1 = t0 + .seconds(1)
+    throttle.recordResult(succeeded: false, now: t1)
+    try expect(!throttle.shouldAllow(now: t1 + .milliseconds(500)), "1st failure cooldown must block at 500ms")
+    try expect(throttle.shouldAllow(now: t1 + .milliseconds(1000)), "1st failure cooldown must expire at 1s")
+
+    let t2 = t1 + .seconds(2)
+    throttle.recordResult(succeeded: false, now: t2)
+    try expect(!throttle.shouldAllow(now: t2 + .milliseconds(1500)), "2nd failure cooldown must block at 1.5s")
+    try expect(throttle.shouldAllow(now: t2 + .milliseconds(2000)), "2nd failure cooldown must expire at 2s")
+
+    let t3 = t2 + .seconds(3)
+    throttle.recordResult(succeeded: false, now: t3)
+    try expect(!throttle.shouldAllow(now: t3 + .milliseconds(3500)), "3rd failure cooldown must block at 3.5s")
+    try expect(throttle.shouldAllow(now: t3 + .milliseconds(4000)), "3rd failure cooldown must cap at 4s")
+
+    let t4 = t3 + .seconds(5)
+    throttle.recordResult(succeeded: false, now: t4)
+    try expect(!throttle.shouldAllow(now: t4 + .milliseconds(3500)), "4th failure cooldown must remain capped at 4s")
+    try expect(throttle.shouldAllow(now: t4 + .milliseconds(4000)), "4th failure cooldown must expire at 4s")
+
+    throttle.reset()
+    try expect(throttle.shouldAllow(now: t4 + .milliseconds(10)), "reset must clear failure backoff immediately")
+}
+
+runTest("trafficLightTapTimeoutCircuitBreaker") {
+    var breaker = TrafficLightLogic.TapTimeoutCircuitBreaker()
+    let t0 = ContinuousClock.now
+
+    try expect(!breaker.isOpen(now: t0), "breaker must start closed")
+    try expect(breaker.recordTimeout(now: t0), "1st timeout must allow re-enable")
+    try expect(!breaker.isOpen(now: t0), "breaker must stay closed after 1st timeout")
+    try expect(breaker.recordTimeout(now: t0 + .seconds(2)), "2nd timeout must allow re-enable")
+    try expect(!breaker.isOpen(now: t0 + .seconds(2)), "breaker must stay closed after 2nd timeout")
+    try expect(!breaker.recordTimeout(now: t0 + .seconds(4)), "3rd timeout in window must trip breaker")
+    try expect(breaker.isOpen(now: t0 + .seconds(4)), "breaker must be open right after tripping")
+
+    let tripTime = t0 + .seconds(4)
+    try expect(breaker.isOpen(now: tripTime + .seconds(14)), "breaker must stay open at +14s")
+    try expect(!breaker.isOpen(now: tripTime + .seconds(15)), "breaker must close at +15s")
+    try expect(breaker.recordTimeout(now: tripTime + .seconds(15)), "breaker must allow timeout again after cooldown")
+
+    var agingBreaker = TrafficLightLogic.TapTimeoutCircuitBreaker()
+    try expect(agingBreaker.recordTimeout(now: t0), "aging test 1st timeout")
+    try expect(agingBreaker.recordTimeout(now: t0 + .seconds(1)), "aging test 2nd timeout")
+    try expect(agingBreaker.recordTimeout(now: t0 + .seconds(12)), "timeouts older than 10s must age out")
+    try expect(!agingBreaker.isOpen(now: t0 + .seconds(12)), "aging breaker must remain closed")
+}
+
+runTest("trafficLightClickStateMachineDroppedUpAndReentry") {
+    let winFrame = CGRect(x: 454, y: 151, width: 1060, height: 640)
+    let closeRect = CGRect(x: 458, y: 154, width: 16, height: 18)
+    let center = CGPoint(x: closeRect.midX, y: closeRect.midY)
+    let snap = TrafficLightLogic.WindowSnapshot(
+        pid: 1234,
+        windowTitle: "企业微信",
+        isMinimized: false,
+        childCount: 4,
+        windowFrame: winFrame,
+        closeButtonFrame: CGRect(x: 460, y: 156, width: 12, height: 14),
+        minimizeButtonFrame: CGRect(x: 478, y: 156, width: 12, height: 14),
+        windowID: 101,
+        generation: 1
+    )
+    let target = TrafficLightLogic.TargetButtonHit(
+        button: .close,
+        hitRect: closeRect,
+        pid: 1234,
+        windowID: 101,
+        windowFrame: winFrame,
+        snapshotGeneration: 1,
+        activationGeneration: 1
+    )
+
+    var sm = TrafficLightLogic.ClickStateMachine(pendingTimeout: .milliseconds(350), hideValidityWindow: .milliseconds(300))
+    let t0 = ContinuousClock.now
+
+    // Arm down(10), drop up(10), then normal non-hit click down(11)/up(11).
+    let (d10, _) = sm.beginMouseDown(now: t0)
+    let p10 = sm.armPendingClick(expectedGeneration: d10, eventNumber: 10, buttonNumber: 0, target: target, now: t0)
+    try expect(p10 != nil, "down(10) should arm pending click")
+
+    let (d11, cancelledOld) = sm.beginMouseDown(now: t0 + .milliseconds(20))
+    try expect(cancelledOld && d11 != p10!.generation && !sm.hasPendingClick, "new down(11) must invalidate dropped click(10)")
+
+    let up11 = sm.handleMouseUp(
+        eventNumber: 11,
+        buttonNumber: 0,
+        location: CGPoint(x: 700, y: 400),
+        optionKeyHeld: false,
+        frontmostPID: 1234,
+        activationGeneration: 1,
+        activeSnapshot: snap,
+        now: t0 + .milliseconds(40)
+    )
+    try expect(up11 == .passThrough, "next normal click up(11) must never be swallowed")
+
+    // Mismatched mouseEventNumber / buttonNumber must not be swallowed.
+    let (d20, _) = sm.beginMouseDown(now: t0 + .milliseconds(60))
+    let p20 = sm.armPendingClick(expectedGeneration: d20, eventNumber: 20, buttonNumber: 0, target: target, now: t0 + .milliseconds(60))
+    try expect(p20 != nil, "down(20) should arm")
+    let strayUp = sm.handleMouseUp(
+        eventNumber: 19,
+        buttonNumber: 0,
+        location: center,
+        optionKeyHeld: false,
+        frontmostPID: 1234,
+        activationGeneration: 1,
+        activeSnapshot: snap,
+        now: t0 + .milliseconds(70)
+    )
+    let wrongBtnUp = sm.handleMouseUp(
+        eventNumber: 20,
+        buttonNumber: 1,
+        location: center,
+        optionKeyHeld: false,
+        frontmostPID: 1234,
+        activationGeneration: 1,
+        activeSnapshot: snap,
+        now: t0 + .milliseconds(75)
+    )
+    try expect(strayUp == .passThrough && wrongBtnUp == .passThrough, "mismatched eventNumber/buttonNumber up must pass through")
+
+    // Stale timer for p20 must not affect newly armed p21.
+    let (d21, _) = sm.beginMouseDown(now: t0 + .milliseconds(80))
+    let p21 = sm.armPendingClick(expectedGeneration: d21, eventNumber: 21, buttonNumber: 0, target: target, now: t0 + .milliseconds(80))
+    try expect(!sm.expirePendingClick(generation: p20!.generation), "old timer must not clear new click")
+    try expect(sm.hasPendingClick && sm.pendingClick?.generation == p21!.generation, "new click must remain active")
+
+    // Option invalidation clears old pending click and timeout clears expired click.
+    try expect(sm.invalidate(reason: .optionKey), "option click must clear pending state")
+    let up21 = sm.handleMouseUp(
+        eventNumber: 21,
+        buttonNumber: 0,
+        location: center,
+        optionKeyHeld: false,
+        frontmostPID: 1234,
+        activationGeneration: 1,
+        activeSnapshot: snap,
+        now: t0 + .milliseconds(90)
+    )
+    try expect(up21 == .passThrough, "up(21) after Option invalidation must pass through")
+
+    let (d30, _) = sm.beginMouseDown(now: t0 + .milliseconds(100))
+    _ = sm.armPendingClick(expectedGeneration: d30, eventNumber: 30, buttonNumber: 0, target: target, now: t0 + .milliseconds(100))
+    let expiredUp = sm.handleMouseUp(
+        eventNumber: 30,
+        buttonNumber: 0,
+        location: center,
+        optionKeyHeld: false,
+        frontmostPID: 1234,
+        activationGeneration: 1,
+        activeSnapshot: snap,
+        now: t0 + .milliseconds(460)
+    )
+    try expect(expiredUp == .passThrough && !sm.hasPendingClick, "expired click must clear and pass through")
+}
+
+runTest("trafficLightClickStateMachineDragOptionDelayedHideAndInvalidation") {
+    let winFrame = CGRect(x: 454, y: 151, width: 1060, height: 640)
+    let closeRect = CGRect(x: 458, y: 154, width: 16, height: 18)
+    let center = CGPoint(x: closeRect.midX, y: closeRect.midY)
+    let snap = TrafficLightLogic.WindowSnapshot(
+        pid: 1234,
+        windowTitle: "企业微信",
+        isMinimized: false,
+        childCount: 4,
+        windowFrame: winFrame,
+        closeButtonFrame: CGRect(x: 460, y: 156, width: 12, height: 14),
+        minimizeButtonFrame: CGRect(x: 478, y: 156, width: 12, height: 14),
+        windowID: 101,
+        generation: 1
+    )
+    let target = TrafficLightLogic.TargetButtonHit(
+        button: .close,
+        hitRect: closeRect,
+        pid: 1234,
+        windowID: 101,
+        windowFrame: winFrame,
+        snapshotGeneration: 1,
+        activationGeneration: 1
+    )
+
+    var sm = TrafficLightLogic.ClickStateMachine(pendingTimeout: .milliseconds(350), hideValidityWindow: .milliseconds(300))
+    let t0 = ContinuousClock.now
+
+    // Drag inside keeps click armed; drag outside cancels click.
+    let (d1, _) = sm.beginMouseDown(now: t0)
+    _ = sm.armPendingClick(expectedGeneration: d1, eventNumber: 1, buttonNumber: 0, target: target, now: t0)
+    try expect(!sm.handleMouseDragged(eventNumber: 1, buttonNumber: 0, location: CGPoint(x: center.x + 2, y: center.y + 1), now: t0 + .milliseconds(10)),
+               "jitter inside button must keep click armed")
+    try expect(sm.handleMouseDragged(eventNumber: 1, buttonNumber: 0, location: CGPoint(x: center.x + 30, y: center.y), now: t0 + .milliseconds(20)),
+               "drag out of button must cancel click")
+    try expect(sm.handleMouseUp(eventNumber: 1, buttonNumber: 0, location: center, optionKeyHeld: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(30)) == .passThrough,
+               "dragging back in after drag-out must not hide")
+
+    // Option held on up or releasing outside rect swallows paired up without hiding.
+    let (d2, _) = sm.beginMouseDown(now: t0 + .milliseconds(50))
+    _ = sm.armPendingClick(expectedGeneration: d2, eventNumber: 2, buttonNumber: 0, target: target, now: t0 + .milliseconds(50))
+    try expect(sm.handleMouseUp(eventNumber: 2, buttonNumber: 0, location: center, optionKeyHeld: true, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(60)) == .swallowNoHide,
+               "Option held on release must not request hide")
+
+    let (d3, _) = sm.beginMouseDown(now: t0 + .milliseconds(70))
+    _ = sm.armPendingClick(expectedGeneration: d3, eventNumber: 3, buttonNumber: 0, target: target, now: t0 + .milliseconds(70))
+    try expect(sm.handleMouseUp(eventNumber: 3, buttonNumber: 0, location: CGPoint(x: 900, y: 500), optionKeyHeld: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(80)) == .swallowNoHide,
+               "release outside button must not request hide")
+
+    // Valid pair requests hide; consume succeeds only when unchanged and fresh.
+    let (d4, _) = sm.beginMouseDown(now: t0 + .milliseconds(100))
+    _ = sm.armPendingClick(expectedGeneration: d4, eventNumber: 4, buttonNumber: 0, target: target, now: t0 + .milliseconds(100))
+    let up4 = sm.handleMouseUp(eventNumber: 4, buttonNumber: 0, location: center, optionKeyHeld: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(120))
+    guard case .swallowAndHide(let req4) = up4 else {
+        throw AssertionFailure(description: "valid paired click must request hide, got \(up4)")
+    }
+    try expect(sm.consumeHideRequest(req4, shouldStop: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(150)),
+               "fresh matching hide request must succeed")
+    try expect(!sm.consumeHideRequest(req4, shouldStop: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(160)),
+               "hide request must be single-use")
+
+    // Delayed hide cancelled by reactivation, window change, new down, tapDisabled, or expiry.
+    func issueHide(eventNumber: Int64, at time: ContinuousClock.Instant) throws -> TrafficLightLogic.HideRequest {
+        let (dg, _) = sm.beginMouseDown(now: time)
+        _ = sm.armPendingClick(expectedGeneration: dg, eventNumber: eventNumber, buttonNumber: 0, target: target, now: time)
+        let outcome = sm.handleMouseUp(eventNumber: eventNumber, buttonNumber: 0, location: center, optionKeyHeld: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: time + .milliseconds(10))
+        guard case .swallowAndHide(let req) = outcome else {
+            throw AssertionFailure(description: "expected swallowAndHide")
+        }
+        return req
+    }
+
+    let rReactivate = try issueHide(eventNumber: 5, at: t0 + .milliseconds(200))
+    try expect(!sm.consumeHideRequest(rReactivate, shouldStop: false, frontmostPID: 1234, activationGeneration: 2, activeSnapshot: snap, now: t0 + .milliseconds(220)),
+               "reactivation must cancel stale hide")
+
+    let rWinMoved = try issueHide(eventNumber: 6, at: t0 + .milliseconds(300))
+    let movedSnap = TrafficLightLogic.WindowSnapshot(
+        pid: 1234,
+        windowTitle: "企业微信",
+        isMinimized: false,
+        childCount: 4,
+        windowFrame: winFrame.offsetBy(dx: 20, dy: 0),
+        closeButtonFrame: CGRect(x: 480, y: 156, width: 12, height: 14),
+        minimizeButtonFrame: CGRect(x: 498, y: 156, width: 12, height: 14),
+        windowID: 101,
+        generation: 2
+    )
+    try expect(sm.handleSnapshotUpdated(movedSnap), "moved window snapshot must invalidate pending hide")
+    try expect(!sm.consumeHideRequest(rWinMoved, shouldStop: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: movedSnap, now: t0 + .milliseconds(320)),
+               "moved window must cancel stale hide")
+
+    let rNewDown = try issueHide(eventNumber: 7, at: t0 + .milliseconds(400))
+    _ = sm.beginMouseDown(now: t0 + .milliseconds(415))
+    try expect(!sm.consumeHideRequest(rNewDown, shouldStop: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(420)),
+               "new click must cancel stale hide")
+
+    let rTapDisabled = try issueHide(eventNumber: 8, at: t0 + .milliseconds(500))
+    try expect(sm.invalidate(reason: .tapDisabled), "tapDisabled must clear pending hide")
+    try expect(!sm.consumeHideRequest(rTapDisabled, shouldStop: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(520)),
+               "tapDisabled must cancel stale hide")
+
+    let rExpired = try issueHide(eventNumber: 9, at: t0 + .milliseconds(600))
+    try expect(!sm.consumeHideRequest(rExpired, shouldStop: false, frontmostPID: 1234, activationGeneration: 1, activeSnapshot: snap, now: t0 + .milliseconds(950)),
+               "expired delayed hide must be cancelled")
+}
+
+runTest("trafficLightSameFrameSubWindowOverlapAndUniqueIdentity") {
+    let winFrame = CGRect(x: 454, y: 151, width: 1060, height: 640)
+    let closeCenter = CGPoint(x: 466, y: 163)
+
+    let sameFrameSub = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234, layer: 0, alpha: 1.0, bounds: winFrame, windowID: 202, title: ""
+    )
+    let mainWin = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234, layer: 0, alpha: 1.0, bounds: winFrame, windowID: 101, title: ""
+    )
+
+    try expect(
+        TrafficLightLogic.resolveUniqueMainWindowID(windows: [mainWin], expectedPID: 1234, expectedFrame: winFrame) == 101,
+        "unique main window should resolve its windowID"
+    )
+    try expect(
+        TrafficLightLogic.resolveUniqueMainWindowID(windows: [sameFrameSub, mainWin], expectedPID: 1234, expectedFrame: winFrame) == nil,
+        "two same-PID same-frame windows must be treated as ambiguous"
+    )
+    let titledSub = TrafficLightLogic.ScreenWindowEntry(
+        ownerPID: 1234, layer: 0, alpha: 1.0, bounds: winFrame, windowID: 303, title: "扫码认证"
+    )
+    try expect(
+        TrafficLightLogic.resolveUniqueMainWindowID(windows: [titledSub], expectedPID: 1234, expectedFrame: winFrame) == nil,
+        "non-empty mismatched title must not resolve as main window"
+    )
+
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [sameFrameSub, mainWin],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame,
+            expectedWindowID: 101,
+            requireUniqueWindowID: true
+        ),
+        "same-frame sub-window in front of main window must fail identity check"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [mainWin],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame,
+            expectedWindowID: nil,
+            requireUniqueWindowID: true
+        ),
+        "missing expected windowID must fail open when unique identity is required"
+    )
+    try expect(
+        !TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [sameFrameSub, mainWin],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame
+        ),
+        "duplicate same-PID same-frame windows must be rejected even without windowID"
+    )
+    try expect(
+        TrafficLightLogic.topmostWindowMatchesMainFrame(
+            windows: [mainWin],
+            clickPoint: closeCenter,
+            expectedPID: 1234,
+            expectedFrame: winFrame,
+            expectedWindowID: 101,
+            requireUniqueWindowID: true
+        ),
+        "unique matching main window must pass"
+    )
+}
+
+runTest("flowEngineTakeoverWhileWaitingForConfirmPageStopsEverything") {
+    let mock = MockWeComBackend()
+    mock.pendingPolls = [[pendingPage]]
+    mock.onPollConfirm = { poll in
+        if poll == 1 {
+            mock.currentHeader = "用户切走的群"
+        }
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+        throw AssertionFailure(description: "Expected userTakeover during confirm page wait")
+    } catch let err as WeComDriverError {
+        if case .userTakeover(_, _, let wroteLink, let sent, let confirmAttempted, let confirmed) = err {
+            try expect(wroteLink && sent && !confirmAttempted && !confirmed, "stage flags mismatch: \(err)")
+        } else {
+            throw AssertionFailure(description: "expected userTakeover, got \(err)")
+        }
+        try expect(mock.returnCount == 1 && mock.linkPressCount == 1 && mock.confirmPressCount == 0 && mock.closeCount == 0 && mock.restoreCount == 0,
+                   "must stop before confirm/close/restore and never resend")
+        try expect(mock.markedTakeoverReasons == [.chatSwitched] && mock.stopStealthCount >= 1,
+                   "must notify backend takeover and detach listeners")
+    }
+}
+
+runTest("flowEngineTakeoverBeforeReturnOpenRevealAndOnCompletionFailureOrTimeout") {
+    // Takeover after write and before Return: must NOT post Return.
+    let preReturn = MockWeComBackend()
+    preReturn.onWriteCompose = {
+        preReturn.simulatedTakeoverReason = .composeChanged
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: preReturn)
+        throw AssertionFailure(description: "Expected userTakeover before Return")
+    } catch let err as WeComDriverError {
+        if case .userTakeover(_, _, let wroteLink, let sent, _, let confirmed) = err {
+            try expect(wroteLink && !sent && !confirmed, "must report wroteLink=true, sent=false: \(err)")
+        } else {
+            throw AssertionFailure(description: "expected userTakeover, got \(err)")
+        }
+        try expect(preReturn.writeCount == 1 && preReturn.returnCount == 0 && preReturn.restoreCount == 0,
+                   "must not post Return or restore after pre-Return takeover")
+    }
+
+    // Takeover during bubble wait: must NOT resend or open link.
+    let bubbleMock = MockWeComBackend()
+    bubbleMock.linkAppearsAfterReturn = false
+    bubbleMock.onHasNewMessageLink = {
+        bubbleMock.simulatedTakeoverReason = .chatSwitched
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: bubbleMock, messageWaitTimeout: 0.05)
+        throw AssertionFailure(description: "Expected userTakeover during bubble wait")
+    } catch let err as WeComDriverError {
+        if case .userTakeover(_, _, _, let sent, _, let confirmed) = err {
+            try expect(sent && !confirmed, "bubble takeover must report sent=true, confirmed=false")
+        } else {
+            throw AssertionFailure(description: "expected userTakeover, got \(err)")
+        }
+        try expect(bubbleMock.returnCount == 1 && bubbleMock.linkPressCount == 0 && bubbleMock.restoreCount == 0,
+                   "must not resend, open link, or restore after bubble takeover")
+    }
+
+    // Takeover on open-only manual confirm before reveal: must NOT reveal or restore.
+    let manualMock = MockWeComBackend()
+    manualMock.onPollConfirm = { _ in
+        manualMock.simulatedTakeoverReason = .chatSwitched
+    }
+    var manualOpts = LoginOptions()
+    manualOpts.autoConfirm = false
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: manualOpts, backend: manualMock)
+        throw AssertionFailure(description: "Expected userTakeover before manual reveal")
+    } catch let err as WeComDriverError {
+        guard case .userTakeover = err else {
+            throw AssertionFailure(description: "expected userTakeover, got \(err)")
+        }
+        try expect(manualMock.revealCount == 0 && manualMock.confirmPressCount == 0 && manualMock.restoreCount == 0,
+                   "must not reveal or restore after takeover in manual mode")
+    }
+
+    // Takeover during waitForConfirmCompletion returning .failed: must report takeover, no close, no restore.
+    let failMock = MockWeComBackend()
+    failMock.completionResult = .failed("网络错误")
+    failMock.onWaitCompletion = {
+        failMock.simulatedTakeoverReason = .chatSwitched
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: failMock)
+        throw AssertionFailure(description: "Expected userTakeover on post-submit failure")
+    } catch let err as WeComDriverError {
+        if case .userTakeover(_, _, _, let sent, let confirmAttempted, let confirmed) = err {
+            try expect(sent && confirmAttempted && !confirmed, "post-submit failure takeover flags mismatch: \(err)")
+        } else {
+            throw AssertionFailure(description: "expected userTakeover, got \(err)")
+        }
+        try expect(failMock.closeCount == 0 && failMock.restoreCount == 0, "must keep window and skip restore on failure+takeover")
+    }
+
+    // Takeover during waitForConfirmCompletion returning .timedOut: must report takeover, no close, no restore.
+    let timeoutMock = MockWeComBackend()
+    timeoutMock.completionResult = .timedOut
+    timeoutMock.onWaitCompletion = {
+        timeoutMock.currentHeader = "其他会话"
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: timeoutMock)
+        throw AssertionFailure(description: "Expected userTakeover on post-submit timeout")
+    } catch let err as WeComDriverError {
+        if case .userTakeover(_, _, _, let sent, let confirmAttempted, let confirmed) = err {
+            try expect(sent && confirmAttempted && !confirmed, "post-submit timeout takeover flags mismatch: \(err)")
+        } else {
+            throw AssertionFailure(description: "expected userTakeover, got \(err)")
+        }
+        try expect(timeoutMock.closeCount == 0 && timeoutMock.restoreCount == 0, "must keep window and skip restore on timeout+takeover")
+    }
+
+    // Post-return failure caused by takeover must report takeover and skip restore.
+    let postFailMock = MockWeComBackend()
+    postFailMock.postReturnSucceeds = false
+    postFailMock.onPostReturnFail = {
+        postFailMock.simulatedTakeoverReason = .composeChanged
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: postFailMock)
+        throw AssertionFailure(description: "Expected userTakeover when postReturnOnce aborts due to takeover")
+    } catch let err as WeComDriverError {
+        if case .userTakeover(_, _, let wroteLink, let sent, _, _) = err {
+            try expect(wroteLink && !sent, "expected wroteLink=true, sent=false on aborted return: \(err)")
+        } else {
+            throw AssertionFailure(description: "expected userTakeover, got \(err)")
+        }
+        try expect(postFailMock.returnCount == 1 && postFailMock.restoreCount == 0, "must not resend or restore")
+    }
+}
+
+runTest("flowEngineRealRestoreNeverMisreportsTakeoverAndStopsStealthOnce") {
+    // Auto-confirm success with genuine chat restoration must not misreport takeover or double-stop stealth.
+    let successMock = MockWeComBackend()
+    successMock.restoredHeader = "其他同事"
+    let successReport = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: successMock)
+    try expect(
+        successReport.outcome == .submittedConfirmed
+            && successReport.confirmed
+            && successReport.closedWindow
+            && successReport.restoredChat
+            && !successReport.takeoverDetected
+            && successReport.takeoverNotice == nil,
+        "real restore on success must not report takeover"
+    )
+    try expect(
+        successMock.currentHeader == "其他同事"
+            && successMock.markedTakeoverReasons.isEmpty
+            && successMock.restoreCount == 1
+            && successMock.stopStealthCount == 1
+            && successMock.lifecycleEvents == ["restore", "stopStealth"],
+        "unexpected success cleanup sequence: \(successMock.lifecycleEvents), marked=\(successMock.markedTakeoverReasons)"
+    )
+
+    // Failure cleanup with genuine chat restoration (pre-send focus failure).
+    let focusFailMock = MockWeComBackend()
+    focusFailMock.restoredHeader = "其他同事"
+    focusFailMock.focusAvailable = false
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: focusFailMock)
+        throw AssertionFailure(description: "Expected inputFocusUnavailable")
+    } catch WeComDriverError.inputFocusUnavailable {
+        try expect(
+            focusFailMock.currentHeader == "其他同事"
+                && focusFailMock.markedTakeoverReasons.isEmpty
+                && focusFailMock.restoreCount == 1
+                && focusFailMock.stopStealthCount == 1
+                && focusFailMock.lifecycleEvents == ["restore", "stopStealth"],
+            "unexpected failure cleanup sequence: \(focusFailMock.lifecycleEvents), marked=\(focusFailMock.markedTakeoverReasons)"
+        )
+    }
+
+    // Failure cleanup with genuine chat restoration (confirm page timeout).
+    let timeoutFailMock = MockWeComBackend()
+    timeoutFailMock.restoredHeader = "其他同事"
+    timeoutFailMock.confirmCandidates = [pendingPage]
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: timeoutFailMock, confirmPollTimeout: 0.02)
+        throw AssertionFailure(description: "Expected confirmWindowTimeout")
+    } catch WeComDriverError.confirmWindowTimeout {
+        try expect(
+            timeoutFailMock.currentHeader == "其他同事"
+                && timeoutFailMock.markedTakeoverReasons.isEmpty
+                && timeoutFailMock.restoreCount == 1
+                && timeoutFailMock.stopStealthCount == 1
+                && timeoutFailMock.lifecycleEvents == ["restore", "stopStealth"],
+            "unexpected timeout cleanup sequence: \(timeoutFailMock.lifecycleEvents), marked=\(timeoutFailMock.markedTakeoverReasons)"
+        )
+    }
+
+    // Manual confirm must restore before revealing/stopping stealth, report restoredChat, and stop stealth once.
+    let manualMock = MockWeComBackend()
+    manualMock.restoredHeader = "其他同事"
+    var manualOpts = LoginOptions()
+    manualOpts.autoConfirm = false
+    let manualReport = try WeComFlowEngine.execute(url: validTestURL, options: manualOpts, backend: manualMock)
+    try expect(
+        manualReport.outcome == .openedForManualConfirm
+            && !manualReport.confirmed
+            && !manualReport.closedWindow
+            && manualReport.restoredChat
+            && !manualReport.takeoverDetected
+            && manualReport.takeoverNotice == nil,
+        "manual confirm must report restoredChat without takeover"
+    )
+    try expect(
+        manualMock.currentHeader == "其他同事"
+            && manualMock.markedTakeoverReasons.isEmpty
+            && manualMock.revealCount == 1
+            && manualMock.restoreCount == 1
+            && manualMock.stopStealthCount == 1
+            && manualMock.lifecycleEvents == ["restore", "reveal", "stopStealth"],
+        "unexpected manual cleanup sequence: \(manualMock.lifecycleEvents), marked=\(manualMock.markedTakeoverReasons)"
+    )
+
+    // Dry-run must stop stealth only once without restoring.
+    let dryMock = MockWeComBackend()
+    dryMock.restoredHeader = "其他同事"
+    var dryOpts = LoginOptions()
+    dryOpts.dryRun = true
+    let dryReport = try WeComFlowEngine.execute(url: validTestURL, options: dryOpts, backend: dryMock)
+    try expect(
+        dryReport.outcome == .dryRunPassed
+            && !dryReport.restoredChat
+            && !dryReport.takeoverDetected
+            && dryMock.restoreCount == 0
+            && dryMock.stopStealthCount == 1
+            && dryMock.lifecycleEvents == ["stopStealth"],
+        "dryRun must stop stealth once without restoring: \(dryMock.lifecycleEvents)"
+    )
+
+    // User switch after closeConfirmWindow and before restore must still yield.
+    let postCloseTakeover = MockWeComBackend()
+    postCloseTakeover.restoredHeader = "其他同事"
+    postCloseTakeover.onCloseConfirmWindow = {
+        postCloseTakeover.currentHeader = "用户新切的群"
+    }
+    let postCloseReport = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: postCloseTakeover)
+    try expect(
+        postCloseReport.confirmed
+            && postCloseReport.closedWindow
+            && !postCloseReport.restoredChat
+            && postCloseReport.takeoverDetected
+            && postCloseReport.takeoverNotice != nil,
+        "user switch before restore after closing window must yield"
+    )
+    try expect(
+        postCloseTakeover.restoreCount == 0
+            && postCloseTakeover.stopStealthCount == 1
+            && postCloseTakeover.markedTakeoverReasons == [.chatSwitched]
+            && postCloseTakeover.lifecycleEvents == ["markTakeover", "stopStealth"],
+        "unexpected post-close takeover sequence: \(postCloseTakeover.lifecycleEvents)"
+    )
+
+    // User switch before restore on failure path must still report takeover and skip restore.
+    let failTakeover = MockWeComBackend()
+    failTakeover.restoredHeader = "其他同事"
+    failTakeover.completionResult = .failed("网络错误")
+    failTakeover.onWaitCompletion = {
+        failTakeover.currentHeader = "用户新切的群"
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: failTakeover)
+        throw AssertionFailure(description: "Expected userTakeover before failure cleanup restore")
+    } catch WeComDriverError.userTakeover {
+        try expect(
+            failTakeover.restoreCount == 0
+                && failTakeover.stopStealthCount == 1
+                && failTakeover.markedTakeoverReasons == [.chatSwitched],
+            "failure path must yield to user takeover before restore"
+        )
+    }
+
+    // User switch before manual confirm reveal/restore must still yield.
+    let manualTakeover = MockWeComBackend()
+    manualTakeover.restoredHeader = "其他同事"
+    manualTakeover.onPollConfirm = { _ in
+        manualTakeover.currentHeader = "用户新切的群"
+    }
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: manualOpts, backend: manualTakeover)
+        throw AssertionFailure(description: "Expected userTakeover before manual reveal/restore")
+    } catch WeComDriverError.userTakeover {
+        try expect(
+            manualTakeover.revealCount == 0
+                && manualTakeover.restoreCount == 0
+                && manualTakeover.stopStealthCount == 1
+                && manualTakeover.markedTakeoverReasons == [.chatSwitched],
+            "manual path must yield to user takeover before reveal/restore"
+        )
+    }
+}
+
+runTest("flowEngineAvoidsDuplicateHeaderChecksDuringPollingAndCleanup") {
+    let mock = MockWeComBackend()
+    mock.restoredHeader = "其他同事"
+    mock.linkAppearsAfterReturn = false
+    mock.pendingPolls = [[pendingPage], [pendingPage]]
+
+    var bubblePolls = 0
+    var bubbleHeaderSnapshots: [Int] = []
+    mock.onHasNewMessageLink = {
+        bubblePolls += 1
+        bubbleHeaderSnapshots.append(mock.headerCheckCount)
+        if bubblePolls == 3 {
+            mock.preExistingLinks += 1
+        }
+    }
+
+    var confirmHeaderSnapshots: [Int] = []
+    mock.onPollConfirm = { _ in
+        confirmHeaderSnapshots.append(mock.headerCheckCount)
+    }
+
+    var completionHeaderCount = 0
+    mock.onWaitCompletion = {
+        completionHeaderCount = mock.headerCheckCount
+    }
+
+    var opts = LoginOptions()
+    opts.closeConfirmWindow = false
+    let report = try WeComFlowEngine.execute(url: validTestURL, options: opts, backend: mock)
+
+    try expect(
+        report.confirmed
+            && report.restoredChat
+            && !report.takeoverDetected
+            && mock.currentHeader == "其他同事"
+            && mock.markedTakeoverReasons.isEmpty
+            && mock.restoreCount == 1
+            && mock.stopStealthCount == 1,
+        "polling check flow must succeed and restore cleanly once"
+    )
+    try expect(
+        bubbleHeaderSnapshots == [5, 6, 7],
+        "expected exactly 1 header check per bubble poll without duplicate pre-compose check, got \(bubbleHeaderSnapshots)"
+    )
+    try expect(
+        confirmHeaderSnapshots == [9, 10, 11],
+        "expected exactly 1 header check per confirm poll, got \(confirmHeaderSnapshots)"
+    )
+    try expect(
+        completionHeaderCount == 12 && mock.headerCheckCount == 13,
+        "expected 1 check before confirm and 1 check in cleanup when not closing window, got completion=\(completionHeaderCount) total=\(mock.headerCheckCount)"
+    )
+}
+
+private func makeMenuCandidate(
+    id: Int = 1,
+    container: CGRect = CGRect(x: 411, y: 64, width: 1299, height: 911),
+    containerRoles: [String] = ["AXSplitGroup", kAXButtonRole],
+    content: CGRect = CGRect(x: 411, y: 64, width: 1299, height: 870),
+    contentRoles: [String] = [kAXScrollAreaRole],
+    button: CGRect = CGRect(x: 1652, y: 933, width: 59, height: 43),
+    title: String = "",
+    desc: String = "",
+    help: String = "",
+    identifier: String = "",
+    subrole: String = "",
+    value: String = "",
+    childCount: Int = 0,
+    enabled: Bool = true,
+    actions: [String] = [kAXPressAction],
+    inMainWindow: Bool = true
+) -> MenuModeToggleCandidate<Int> {
+    MenuModeToggleCandidate(
+        element: id,
+        containerFrame: container,
+        containerChildRoles: containerRoles,
+        contentFrame: content,
+        contentChildRoles: contentRoles,
+        buttonFrame: button,
+        buttonTitle: title,
+        buttonDescription: desc,
+        buttonHelp: help,
+        buttonIdentifier: identifier,
+        buttonSubrole: subrole,
+        buttonValue: value,
+        buttonChildCount: childCount,
+        buttonEnabled: enabled,
+        buttonActions: actions,
+        buttonInMainWindow: inMainWindow
+    )
+}
+
+runTest("menuModeToggleMatchesObservedLayoutAndResizeWithinTolerance") {
+    let observedWin = CGRect(x: 0, y: 0, width: 1710, height: 975)
+    let observed = makeMenuCandidate()
+    try expect(
+        WeComDriver.resolveMenuModeToggle(windowFrame: observedWin, candidates: [observed]) == .found(1),
+        "observed WeCom menu-mode toggle layout must match"
+    )
+    try expect(
+        WeComDriver.decideMenuModeToggleAction(
+            hasExistingEditor: false,
+            dryRun: false,
+            hasTakeover: false,
+            headerMatches: true,
+            selectedRowMatches: true,
+            toggleMatch: .found(1)
+        ) == .press(1),
+        "unique validated button with safe guards must return .press(1)"
+    )
+
+    // Translated & resized window, including negative display origin.
+    let resizedWin = CGRect(x: 200, y: 120, width: 1280, height: 760)
+    let resized = makeMenuCandidate(
+        id: 2,
+        container: CGRect(x: 512, y: 180, width: 968, height: 700),
+        content: CGRect(x: 512, y: 180, width: 968, height: 660),
+        button: CGRect(x: 1424, y: 839, width: 57, height: 42)
+    )
+    try expect(
+        WeComDriver.resolveMenuModeToggle(windowFrame: resizedWin, candidates: [resized]) == .found(2),
+        "translated and resized window with same structure must match"
+    )
+    let negWin = CGRect(x: -1440, y: -100, width: 1440, height: 900)
+    let neg = makeMenuCandidate(
+        id: 3,
+        container: CGRect(x: -1080, y: -36, width: 1080, height: 836),
+        content: CGRect(x: -1080, y: -36, width: 1080, height: 796),
+        button: CGRect(x: -58, y: 758, width: 60, height: 44)
+    )
+    try expect(
+        WeComDriver.resolveMenuModeToggle(windowFrame: negWin, candidates: [neg]) == .found(3),
+        "negative monitor origin within 2pt tolerance must match"
+    )
+
+    let edgeTol = makeMenuCandidate(button: CGRect(x: 1653, y: 932, width: 59, height: 45))
+    try expect(
+        WeComDriver.resolveMenuModeToggle(windowFrame: observedWin, candidates: [edgeTol]) == .found(1),
+        "2pt corner and content-bottom tolerance must pass"
+    )
+    let overTol = makeMenuCandidate(button: CGRect(x: 1654, y: 933, width: 59, height: 43))
+    try expect(
+        WeComDriver.resolveMenuModeToggle(windowFrame: observedWin, candidates: [overTol]) == .notFound,
+        "3pt corner offset must be rejected"
+    )
+}
+
+runTest("menuModeToggleRejectsFakeButtonsWrongStructureAndAmbiguity") {
+    let win = CGRect(x: 0, y: 0, width: 1710, height: 975)
+    let fakeButtons: [(String, MenuModeToggleCandidate<Int>)] = [
+        ("title", makeMenuCandidate(title: "切换")),
+        ("desc", makeMenuCandidate(desc: "菜单")),
+        ("help", makeMenuCandidate(help: "切换输入")),
+        ("identifier", makeMenuCandidate(identifier: "menu_btn")),
+        ("subrole", makeMenuCandidate(subrole: "AXCloseButton")),
+        ("value", makeMenuCandidate(value: "1")),
+        ("has child", makeMenuCandidate(childCount: 1)),
+        ("no AXPress", makeMenuCandidate(actions: ["AXShowMenu"])),
+        ("other window", makeMenuCandidate(inMainWindow: false)),
+        ("wider than observed", makeMenuCandidate(button: CGRect(x: 1620, y: 933, width: 91, height: 43))),
+        ("taller than observed", makeMenuCandidate(content: CGRect(x: 411, y: 64, width: 1299, height: 864),
+                                                  button: CGRect(x: 1652, y: 927, width: 59, height: 49))),
+        ("full-width button", makeMenuCandidate(button: CGRect(x: 411, y: 933, width: 1299, height: 43)))
+    ]
+    for (name, fake) in fakeButtons {
+        try expect(
+            WeComDriver.resolveMenuModeToggle(windowFrame: win, candidates: [fake]) == .notFound,
+            "fake button (\(name)) must be rejected"
+        )
+    }
+
+    let wrongStructures: [(String, MenuModeToggleCandidate<Int>)] = [
+        ("3 children", makeMenuCandidate(containerRoles: ["AXSplitGroup", kAXButtonRole, "AXGroup"])),
+        ("reversed children", makeMenuCandidate(containerRoles: [kAXButtonRole, "AXSplitGroup"])),
+        ("table content", makeMenuCandidate(contentRoles: [kAXTableRole])),
+        ("web content", makeMenuCandidate(contentRoles: ["AXWebArea"])),
+        ("2 content children", makeMenuCandidate(contentRoles: [kAXScrollAreaRole, kAXStaticTextRole])),
+        ("narrow container", makeMenuCandidate(container: CGRect(x: 1310, y: 64, width: 400, height: 911), content: CGRect(x: 1310, y: 64, width: 400, height: 870))),
+        ("inside sidebar", makeMenuCandidate(container: CGRect(x: 180, y: 64, width: 1530, height: 911), content: CGRect(x: 180, y: 64, width: 1530, height: 870))),
+        ("content gap 3pt", makeMenuCandidate(content: CGRect(x: 411, y: 64, width: 1299, height: 866))),
+        ("content left shift", makeMenuCandidate(content: CGRect(x: 414, y: 64, width: 1296, height: 870)))
+    ]
+    for (name, bad) in wrongStructures {
+        try expect(
+            WeComDriver.resolveMenuModeToggle(windowFrame: win, candidates: [bad]) == .notFound,
+            "wrong structure (\(name)) must be rejected"
+        )
+    }
+
+    let disabled = makeMenuCandidate(enabled: false)
+    try expect(
+        WeComDriver.resolveMenuModeToggle(windowFrame: win, candidates: [disabled]) == .disabled,
+        "matching disabled button must report .disabled"
+    )
+    let first = makeMenuCandidate(id: 1)
+    try expect(
+        WeComDriver.resolveMenuModeToggle(windowFrame: win, candidates: [first, disabled]) == .ambiguous(2),
+        "duplicate matching structures must report .ambiguous(2) even if one is disabled"
+    )
+}
+
+runTest("menuModeToggleDecisionRespectsEditorTakeoverAndRowGuards") {
+    try expect(
+        WeComDriver.decideMenuModeToggleAction(
+            hasExistingEditor: true,
+            dryRun: false,
+            hasTakeover: false,
+            headerMatches: true,
+            selectedRowMatches: true,
+            toggleMatch: MenuModeToggleMatch<Int>.ambiguous(2)
+        ) == .skipExistingEditor,
+        "existing editor must skip toggle lookup/press"
+    )
+
+    let stops: [(String, MenuModeToggleDecision<Int>)] = [
+        ("dryRun", WeComDriver.decideMenuModeToggleAction(hasExistingEditor: false, dryRun: true, hasTakeover: false, headerMatches: true, selectedRowMatches: true, toggleMatch: .found(1))),
+        ("takeover", WeComDriver.decideMenuModeToggleAction(hasExistingEditor: false, dryRun: false, hasTakeover: true, headerMatches: true, selectedRowMatches: true, toggleMatch: .found(1))),
+        ("headerMismatch", WeComDriver.decideMenuModeToggleAction(hasExistingEditor: false, dryRun: false, hasTakeover: false, headerMatches: false, selectedRowMatches: true, toggleMatch: .found(1))),
+        ("selectedMismatch", WeComDriver.decideMenuModeToggleAction(hasExistingEditor: false, dryRun: false, hasTakeover: false, headerMatches: true, selectedRowMatches: false, toggleMatch: .found(1))),
+        ("disabled", WeComDriver.decideMenuModeToggleAction(hasExistingEditor: false, dryRun: false, hasTakeover: false, headerMatches: true, selectedRowMatches: true, toggleMatch: .disabled)),
+        ("ambiguous", WeComDriver.decideMenuModeToggleAction(hasExistingEditor: false, dryRun: false, hasTakeover: false, headerMatches: true, selectedRowMatches: true, toggleMatch: .ambiguous(2))),
+        ("notFound", WeComDriver.decideMenuModeToggleAction(hasExistingEditor: false, dryRun: false, hasTakeover: false, headerMatches: true, selectedRowMatches: true, toggleMatch: .notFound))
+    ]
+    for (name, decision) in stops {
+        if case .stop(let reason) = decision {
+            try expect(!reason.isEmpty, "\(name) stop reason must be non-empty")
+        } else {
+            throw AssertionFailure(description: "\(name) must stop, got \(decision)")
+        }
+    }
+
+    let previewOnlySelected = WeComDriver.primaryTitleMatches(
+        "目标应用",
+        texts: [("目标应用", 20), ("其他会话", 10)],
+        minY: { CGFloat($0) }
+    )
+    try expect(!previewOnlySelected, "preview-only row text must not satisfy selected row guard")
 }
 
 print("Summary: \(passed) passed, \(failed) failed")
