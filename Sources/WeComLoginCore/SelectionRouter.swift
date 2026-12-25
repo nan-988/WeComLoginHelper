@@ -67,4 +67,22 @@ public enum SelectionRouter {
 
         return image.cropping(to: cropRect)
     }
+
+    public static func shouldAutoLoginOnQR(
+        route: SelectionActionRoute,
+        autoLoginEnabled: Bool,
+        source: SelectionTriggerSource
+    ) -> Bool {
+        guard autoLoginEnabled else { return false }
+        guard case .weComLogin = route else { return false }
+        guard case .manualDrag(optionHeld: false) = source else { return false }
+        return true
+    }
+}
+
+public enum SelectionTriggerSource: Equatable, Sendable {
+    case manualDrag(optionHeld: Bool)
+    case smartSnapClick
+    case editedSelection
+    case historyReplay
 }

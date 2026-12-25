@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import CoreImage
 import CoreText
@@ -516,26 +517,54 @@ runTest("hotKeySpecDisplayAndValidation") {
     let def = HotKeySpec.defaultShortcut
     try expect(def.displayString == "⌥⇧L", "default displayString should be ⌥⇧L, got \(def.displayString)")
     try expect(def.validationError() == nil, "default shortcut should be valid")
+    try expect(def.cautionHint == nil, "default shortcut should not have caution hint")
 
     let ctrlOptA = HotKeySpec(keyCode: 0, carbonModifiers: 0x1800)
     try expect(ctrlOptA.displayString == "⌃⌥A", "expected ⌃⌥A, got \(ctrlOptA.displayString)")
     try expect(ctrlOptA.validationError() == nil, "⌃⌥A should be valid")
 
+    // Snipaste-style permissive rules: bare keys, Shift+key, and Cmd+letter are allowed
     let bareKey = HotKeySpec(keyCode: 0, carbonModifiers: 0)
-    try expect(bareKey.validationError() != nil, "bare key without modifiers must be rejected")
+    try expect(bareKey.validationError() == nil, "bare key should be allowed in Snipaste style")
+    try expect(bareKey.cautionHint != nil, "bare printable key should carry non-blocking caution hint")
+
+    let shiftA = HotKeySpec(keyCode: 0, carbonModifiers: UInt32(shiftKey))
+    try expect(shiftA.validationError() == nil, "Shift+A should be allowed")
 
     let cmdQ = HotKeySpec(keyCode: 12, carbonModifiers: 0x0100)
-    try expect(cmdQ.validationError() != nil, "⌘Q must be rejected")
+    try expect(cmdQ.validationError() == nil, "⌘Q should be allowed")
+    try expect(cmdQ.cautionHint != nil, "⌘Q should carry non-blocking caution hint")
 
     let cmdShiftQ = HotKeySpec(keyCode: 12, carbonModifiers: 0x0300)
-    try expect(cmdShiftQ.validationError() != nil, "⌘⇧Q must be rejected")
+    try expect(cmdShiftQ.validationError() == nil, "⌘⇧Q should be allowed")
 
     let cmdC = HotKeySpec(keyCode: 8, carbonModifiers: 0x0100)
-    try expect(cmdC.validationError() != nil, "⌘C must be rejected")
+    try expect(cmdC.validationError() == nil, "⌘C should be allowed")
 
     let cmdShiftK = HotKeySpec(keyCode: 40, carbonModifiers: 0x0300)
     try expect(cmdShiftK.displayString == "⇧⌘K", "expected ⇧⌘K, got \(cmdShiftK.displayString)")
     try expect(cmdShiftK.validationError() == nil, "⇧⌘K should be valid")
+
+    // Only bare Escape is reserved for cancel
+    let bareEsc = HotKeySpec(keyCode: UInt32(kVK_Escape), carbonModifiers: 0)
+    try expect(bareEsc.validationError() != nil, "bare Esc must remain reserved")
+
+    // Extended keyboard labels
+    try expect(HotKeySpec.keyLabel(for: UInt32(kVK_F19)) == "F19", "F19 label mismatch")
+    try expect(HotKeySpec.keyLabel(for: UInt32(kVK_ANSI_Keypad5)) == "Num5", "Keypad5 label mismatch")
+    try expect(HotKeySpec.keyLabel(for: UInt32(kVK_LeftArrow)) == "←", "Left arrow label mismatch")
+
+    // Double-tap modifier Codable round-trip & legacy JSON backward compatibility
+    let dt = HotKeySpec(doubleTapModifier: .option)
+    try expect(dt.isDoubleTapModifier && dt.displayString == "双击 ⌥", "double tap display mismatch")
+    try expect(dt.validationError() == nil && dt.cautionHint == nil, "double tap should be valid with no caution hint")
+    let encoded = try JSONEncoder().encode(dt)
+    let decoded = try JSONDecoder().decode(HotKeySpec.self, from: encoded)
+    try expect(decoded == dt, "double tap Codable round-trip failed")
+
+    let legacyJSON = #"{"keyCode":37,"carbonModifiers":2560}"#.data(using: .utf8)!
+    let legacyDecoded = try JSONDecoder().decode(HotKeySpec.self, from: legacyJSON)
+    try expect(legacyDecoded == HotKeySpec.defaultShortcut && !legacyDecoded.isDoubleTapModifier, "legacy JSON decode failed")
 }
 
 runTest("customAllowedHostsSeparationFromConfirmPolicy") {
@@ -3618,6 +3647,326 @@ runTest("menuModeToggleDecisionRespectsEditorTakeoverAndRowGuards") {
         minY: { CGFloat($0) }
     )
     try expect(!previewOnlySelected, "preview-only row text must not satisfy selected row guard")
+}
+
+// MARK: - Snipaste Integration Tests
+
+runTest("hotKeySpecFunctionKeysAndConflicts") {
+    let f1 = HotKeySpec(keyCode: UInt32(kVK_F1), carbonModifiers: 0)
+    try expect(f1.isFunctionKey, "kVK_F1 must be recognized as function key")
+    try expect(f1.validationError() == nil, "bare F1 must be allowed")
+    try expect(f1.displayString == "F1", "expected F1, got \(f1.displayString)")
+
+    let f12 = HotKeySpec(keyCode: UInt32(kVK_F12), carbonModifiers: UInt32(shiftKey))
+    try expect(f12.isFunctionKey, "kVK_F12 must be recognized as function key")
+    try expect(f12.validationError() == nil, "Shift+F12 must be allowed")
+
+    try expect(HotKeySpec.functionKeyCodes.count == 20, "all 20 F-keys must be listed explicitly")
+    let f20 = HotKeySpec(keyCode: UInt32(kVK_F20), carbonModifiers: 0)
+    try expect(f20.isFunctionKey && f20.displayString == "F20", "F20 must be recognized as function key")
+    let nonFKey = HotKeySpec(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: 0)
+    try expect(!nonFKey.isFunctionKey, "P must not be a function key")
+    try expect(nonFKey.validationError() == nil, "bare P should be allowed in Snipaste style")
+
+    let bindings: [HotKeyAction: HotKeySpec] = [
+        .capture: .defaultShortcut,
+        .captureOnly: .defaultCaptureOnlyShortcut,
+        .pasteToPin: .defaultPastePinShortcut,
+        .toggleHidePins: .defaultToggleHidePinsShortcut
+    ]
+    try expect(HotKeyAction.allCases.count == 9, "expected 9 Snipaste-aligned hotkey actions")
+    try expect(HotKeyAction.actions(in: .capture).count == 4, "expected 4 capture actions")
+    try expect(HotKeyAction.actions(in: .pin).count == 4, "expected 4 pin actions")
+    try expect(HotKeyAction.actions(in: .system).count == 1, "expected 1 system action")
+    try expect(HotKeyAction.captureOnly.defaultSpec?.displayString == "⌥⇧A", "captureOnly default should be ⌥⇧A, got \(String(describing: HotKeyAction.captureOnly.defaultSpec?.displayString))")
+    let boundDefaults = HotKeyAction.allCases.filter { $0.defaultSpec != nil }.count
+    try expect(boundDefaults == 4, "expected 4 default-bound actions and 5 unbound advanced actions")
+    try expect(
+        HotKeySpec.conflict(for: .defaultCaptureOnlyShortcut, action: .capture, in: bindings) == .captureOnly,
+        "assigning captureOnly shortcut to capture must report conflict"
+    )
+    try expect(
+        HotKeySpec.conflict(for: .defaultPastePinShortcut, action: .capture, in: bindings) == .pasteToPin,
+        "assigning pasteToPin shortcut to capture must report conflict"
+    )
+    try expect(
+        HotKeySpec.conflict(for: .defaultShortcut, action: .capture, in: bindings) == nil,
+        "keeping own shortcut must not conflict with self"
+    )
+    try expect(
+        HotKeySpec.conflict(for: f1, action: .capture, in: bindings) == nil,
+        "unused F1 must not conflict"
+    )
+}
+
+runTest("selectionQRAutoLoginCoexistence") {
+    let validQR = SelectionActionRoute.weComLogin(url: "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?key=abc", host: "open.work.weixin.qq.com")
+    let normal = SelectionActionRoute.normalImage
+    let unlisted = SelectionActionRoute.unlistedQR(url: "https://sso.example.com/login?token=x", host: "sso.example.com", redactedURL: "https://sso.example.com/login?token=<redacted:len1>")
+
+    try expect(
+        SelectionRouter.shouldAutoLoginOnQR(route: validQR, autoLoginEnabled: true, source: .manualDrag(optionHeld: false)),
+        "manual drag without Option must auto-login"
+    )
+    try expect(
+        !SelectionRouter.shouldAutoLoginOnQR(route: validQR, autoLoginEnabled: true, source: .manualDrag(optionHeld: true)),
+        "manual drag holding Option must skip auto-login"
+    )
+    try expect(
+        !SelectionRouter.shouldAutoLoginOnQR(route: validQR, autoLoginEnabled: true, source: .smartSnapClick),
+        "single-click smart snap must stay in toolbar"
+    )
+    try expect(
+        !SelectionRouter.shouldAutoLoginOnQR(route: validQR, autoLoginEnabled: true, source: .editedSelection),
+        "edited selection must stay in toolbar"
+    )
+    try expect(
+        !SelectionRouter.shouldAutoLoginOnQR(route: validQR, autoLoginEnabled: true, source: .historyReplay),
+        "history replay must never auto-login"
+    )
+    try expect(
+        !SelectionRouter.shouldAutoLoginOnQR(route: validQR, autoLoginEnabled: false, source: .manualDrag(optionHeld: false)),
+        "disabled autoLogin must not auto-login"
+    )
+    try expect(
+        !SelectionRouter.shouldAutoLoginOnQR(route: normal, autoLoginEnabled: true, source: .manualDrag(optionHeld: false)),
+        "normal image must never auto-login"
+    )
+    try expect(
+        !SelectionRouter.shouldAutoLoginOnQR(route: unlisted, autoLoginEnabled: true, source: .manualDrag(optionHeld: false)),
+        "unlisted QR must never auto-login"
+    )
+}
+
+runTest("selectionGeometryResizeNudgeAndWindowSnap") {
+    let bounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+    let initial = CGRect(x: 100, y: 100, width: 200, height: 150)
+
+    let tr = SelectionGeometry.handlePoint(.topRight, in: initial)
+    try expect(tr == CGPoint(x: 300, y: 250), "topRight handle mismatch: \(tr)")
+    try expect(SelectionGeometry.hitTestHandle(at: CGPoint(x: 303, y: 248), in: initial) == .topRight, "hitTest topRight failed")
+    try expect(SelectionGeometry.hitTestHandle(at: CGPoint(x: 200, y: 175), in: initial) == nil, "interior should not hit handle")
+
+    let shrunk = SelectionGeometry.resizedRect(from: initial, handle: .right, to: CGPoint(x: 90, y: 175), bounds: bounds, minSize: 16)
+    try expect(shrunk.minX == 100 && shrunk.width == 16, "right resize must clamp at minSize without shifting left anchor, got \(shrunk)")
+
+    let topClamped = SelectionGeometry.resizedRect(from: initial, handle: .top, to: CGPoint(x: 200, y: 950), bounds: bounds, minSize: 16)
+    try expect(topClamped.maxY == 800 && topClamped.minY == 100, "top resize must clamp inside bounds, got \(topClamped)")
+
+    let nudged = SelectionGeometry.nudgedRect(initial, dx: -200, dy: 900, bounds: bounds)
+    try expect(nudged.origin.x == 0 && nudged.maxY == 800 && nudged.size == initial.size, "nudge must clamp cleanly, got \(nudged)")
+
+    let appKit = SelectionGeometry.convertCGWindowRectToAppKit(CGRect(x: 50, y: 100, width: 300, height: 200), primaryDisplayHeight: 1080)
+    try expect(appKit == CGRect(x: 50, y: 780, width: 300, height: 200), "Quartz->AppKit Y flip mismatch: \(appKit)")
+
+    let snap = SelectionGeometry.windowSnapRect(
+        at: CGPoint(x: 150, y: 150),
+        candidates: [CGRect(x: 120, y: 120, width: 100, height: 100), bounds],
+        displayBounds: bounds
+    )
+    try expect(snap == CGRect(x: 120, y: 120, width: 100, height: 100), "window snap must pick frontmost candidate")
+}
+
+runTest("colorSamplerPixelAndColorParsing") {
+    let w = 2, h = 2
+    guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+              data: nil,
+              width: w,
+              height: h,
+              bitsPerComponent: 8,
+              bytesPerRow: w * 4,
+              space: srgb,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+          ) else {
+        throw AssertionFailure(description: "failed to allocate test bitmap")
+    }
+    // Top-left (CG y=0..1, AppKit y=1..2) = red; Bottom-right (CG y=1..2, AppKit y=0..1) = blue
+    ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 1, width: 1, height: 1))
+    ctx.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+    ctx.fill(CGRect(x: 1, y: 0, width: 1, height: 1))
+    guard let img = ctx.makeImage() else { throw AssertionFailure(description: "makeImage failed") }
+
+    let topLeft = ColorSampler.samplePixel(in: img, atViewPoint: CGPoint(x: 10, y: 90), viewSize: CGSize(width: 100, height: 100))
+    try expect(topLeft?.hexString == "#FF0000", "expected red at AppKit top-left, got \(String(describing: topLeft))")
+    let bottomRight = ColorSampler.samplePixel(in: img, atViewPoint: CGPoint(x: 90, y: 10), viewSize: CGSize(width: 100, height: 100))
+    try expect(bottomRight?.hexString == "#0000FF", "expected blue at AppKit bottom-right, got \(String(describing: bottomRight))")
+
+    try expect(ColorSampler.parseColorString("#f0a")?.hexString == "#FF00AA", "#RGB failed")
+    try expect(ColorSampler.parseColorString("#112233")?.rgbString == "rgb(17, 34, 51)", "#RRGGBB failed")
+    try expect(ColorSampler.parseColorString("#11223380")?.a == 128, "#RRGGBBAA alpha failed")
+    try expect(ColorSampler.parseColorString("rgb(12, 34, 56)")?.hexString == "#0C2238", "rgb() failed")
+    try expect(ColorSampler.parseColorString("rgba(12, 34, 56, 0.5)")?.a == 128, "rgba() failed")
+    try expect(ColorSampler.parseColorString("rgb(300, 0, 0)") == nil, "out-of-range rgb must be rejected")
+    try expect(ColorSampler.parseColorString("#12345") == nil, "invalid hex length must be rejected")
+    try expect(ColorSampler.parseColorString("not a color #fff") == nil, "extra text must be rejected")
+}
+
+runTest("annotationDocumentUndoRedoHitTestAndStepNumber") {
+    var doc = AnnotationDocument()
+    try expect(doc.nextStepNumber == 1, "initial step number should be 1")
+    let rectItem = AnnotationItem(kind: .rectangle(rect: CGRect(x: 10, y: 10, width: 100, height: 60)), color: .red, lineWidth: 3)
+    let step1 = AnnotationItem(kind: .stepNumber(center: CGPoint(x: 50, y: 50), number: doc.nextStepNumber, radius: 14), color: .blue, lineWidth: 2)
+    doc.append(rectItem)
+    doc.append(step1)
+    try expect(doc.nextStepNumber == 2, "next step number should advance to 2")
+    try expect(doc.hitTest(at: CGPoint(x: 52, y: 52)) == step1.id, "topmost step badge should win hitTest")
+    try expect(doc.hitTest(at: CGPoint(x: 10, y: 40)) == rectItem.id, "border point should hit rectangle")
+
+    doc.beginInteractionUndoSnapshot()
+    doc.translateItem(id: step1.id, dx: 20, dy: 10)
+    try expect(doc.hitTest(at: CGPoint(x: 70, y: 60)) == step1.id, "translated step badge should hit at new position")
+    try expect(doc.undo(), "undo translation should succeed")
+    try expect(doc.hitTest(at: CGPoint(x: 50, y: 50)) == step1.id, "undo should restore step position")
+    try expect(doc.redo(), "redo translation should succeed")
+    try expect(doc.hitTest(at: CGPoint(x: 70, y: 60)) == step1.id, "redo should reapply step position")
+
+    doc.selectedID = step1.id
+    try expect(doc.deleteSelected(), "deleteSelected should remove selected item")
+    try expect(doc.items.count == 1 && doc.selectedID == nil, "one item should remain after delete")
+}
+
+runTest("annotationRendererRetinaCompositeAndMosaic") {
+    let w = 200, h = 100
+    guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+              data: nil,
+              width: w,
+              height: h,
+              bitsPerComponent: 8,
+              bytesPerRow: w * 4,
+              space: srgb,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+          ) else {
+        throw AssertionFailure(description: "bitmap creation failed")
+    }
+    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+    ctx.fill(CGRect(x: 20, y: 20, width: 40, height: 40))
+    guard let base = ctx.makeImage() else { throw AssertionFailure(description: "makeImage failed") }
+
+    let items: [AnnotationItem] = [
+        AnnotationItem(kind: .rectangle(rect: CGRect(x: 5, y: 5, width: 80, height: 40)), color: .red, lineWidth: 3),
+        AnnotationItem(kind: .arrow(start: CGPoint(x: 10, y: 10), end: CGPoint(x: 60, y: 30)), color: .blue, lineWidth: 3),
+        AnnotationItem(kind: .mosaic(rect: CGRect(x: 10, y: 10, width: 30, height: 25), blockSize: 8), color: .black, lineWidth: 1),
+        AnnotationItem(kind: .blur(rect: CGRect(x: 45, y: 10, width: 30, height: 25), radius: 6), color: .black, lineWidth: 1),
+        AnnotationItem(kind: .stepNumber(center: CGPoint(x: 75, y: 35), number: 1, radius: 10), color: .green, lineWidth: 2),
+        AnnotationItem(kind: .text(origin: CGPoint(x: 15, y: 40), text: "OK", fontSize: 14), color: .orange, lineWidth: 2)
+    ]
+
+    guard let out = AnnotationRenderer.renderComposite(
+        baseImage: base,
+        selectionInView: CGRect(x: 0, y: 0, width: 100, height: 50),
+        viewSize: CGSize(width: 100, height: 50),
+        items: items
+    ) else {
+        throw AssertionFailure(description: "renderComposite returned nil")
+    }
+    try expect(out.width == 200 && out.height == 100, "Retina composite must preserve full pixel dimensions, got \(out.width)x\(out.height)")
+}
+
+runTest("captureHistoryStoreRingBufferAndQRExclusion") {
+    let blank = try makeQRImage([])
+    let store = CaptureHistoryStore(maxCount: 3)
+
+    let qrEntry = CaptureHistoryEntry(
+        displayID: 1,
+        displaySize: CGSize(width: 100, height: 100),
+        selectionRect: CGRect(x: 0, y: 0, width: 50, height: 50),
+        annotations: [],
+        baseCroppedImage: blank,
+        renderedImage: blank
+    )
+    try expect(!store.record(qrEntry, isWeComQR: true), "WeCom QR capture must be rejected from history")
+    try expect(store.isEmpty, "history must stay empty after rejected QR capture")
+
+    var ids: [UUID] = []
+    for i in 0..<5 {
+        let e = CaptureHistoryEntry(
+            displayID: 1,
+            displaySize: CGSize(width: 100 + i, height: 100),
+            selectionRect: CGRect(x: 0, y: 0, width: 50, height: 50),
+            annotations: [],
+            baseCroppedImage: blank,
+            renderedImage: blank
+        )
+        ids.append(e.id)
+        try expect(store.record(e, isWeComQR: false), "plain capture must be recorded")
+    }
+    try expect(store.count == 3, "history must cap at maxCount 3")
+    try expect(store.entry(at: 0)?.id == ids[4], "newest entry must be at index 0")
+    try expect(store.entry(at: 2)?.id == ids[2], "oldest retained entry must be ids[2]")
+    store.clear()
+    try expect(store.isEmpty, "clear must empty history")
+}
+
+runTest("clipboardPinParserClassification") {
+    let pngURL = URL(fileURLWithPath: "/tmp/example.PNG")
+    let txtURL = URL(fileURLWithPath: "/tmp/notes.txt")
+    try expect(ClipboardPinParser.classify(fileURLs: [txtURL, pngURL], string: "hello") == .imageFileURL(pngURL), "image file URL should take precedence")
+    try expect(ClipboardPinParser.classify(fileURLs: [], string: "  #3366FF  ") == .color(SampledRGBAColor(r: 0x33, g: 0x66, b: 0xFF), originalText: "#3366FF"), "hex color should classify as .color")
+    try expect(ClipboardPinParser.classify(fileURLs: [], string: "  indented code") == .text("  indented code"), "plain text should preserve indentation")
+    try expect(ClipboardPinParser.classify(fileURLs: [], string: "   \n\t ") == .empty, "whitespace-only string should classify as .empty")
+}
+
+runTest("doubleTapModifierDetectorBehavior") {
+    let detector = DoubleTapModifierDetector(maxTapDuration: 0.35, maxDoubleTapInterval: 0.38)
+
+    // Clean double-tap Option triggers once
+    try expect(detector.handleFlagsChanged(activeModifiers: [.option], timestamp: 1.00) == nil, "first down")
+    try expect(detector.handleFlagsChanged(activeModifiers: [], timestamp: 1.10) == nil, "first up")
+    try expect(detector.handleFlagsChanged(activeModifiers: [.option], timestamp: 1.25) == nil, "second down")
+    try expect(detector.handleFlagsChanged(activeModifiers: [], timestamp: 1.32) == .option, "second up must trigger .option")
+
+    // Immediate 3rd tap must NOT re-trigger
+    try expect(detector.handleFlagsChanged(activeModifiers: [.option], timestamp: 1.42) == nil, "third down")
+    try expect(detector.handleFlagsChanged(activeModifiers: [], timestamp: 1.48) == nil, "third up must not re-trigger")
+
+    // Slow interval (>0.38s) must NOT trigger
+    detector.reset()
+    _ = detector.handleFlagsChanged(activeModifiers: [.command], timestamp: 2.00)
+    _ = detector.handleFlagsChanged(activeModifiers: [], timestamp: 2.10)
+    _ = detector.handleFlagsChanged(activeModifiers: [.command], timestamp: 2.60)
+    try expect(detector.handleFlagsChanged(activeModifiers: [], timestamp: 2.68) == nil, "slow double tap must not trigger")
+
+    // Pressing ⌘C twice must NEVER false-trigger double-tap ⌘
+    detector.reset()
+    _ = detector.handleFlagsChanged(activeModifiers: [.command], timestamp: 3.00)
+    detector.handleOtherKeyDown()
+    _ = detector.handleFlagsChanged(activeModifiers: [], timestamp: 3.12)
+    _ = detector.handleFlagsChanged(activeModifiers: [.command], timestamp: 3.22)
+    detector.handleOtherKeyDown()
+    try expect(detector.handleFlagsChanged(activeModifiers: [], timestamp: 3.30) == nil, "⌘C twice must never trigger double-tap ⌘")
+
+    // Holding two modifiers together cancels tap sequence
+    detector.reset()
+    _ = detector.handleFlagsChanged(activeModifiers: [.shift], timestamp: 4.00)
+    _ = detector.handleFlagsChanged(activeModifiers: [.shift, .command], timestamp: 4.05)
+    _ = detector.handleFlagsChanged(activeModifiers: [], timestamp: 4.12)
+    _ = detector.handleFlagsChanged(activeModifiers: [.shift], timestamp: 4.20)
+    try expect(detector.handleFlagsChanged(activeModifiers: [], timestamp: 4.26) == nil, "multi-modifier chord must cancel double-tap")
+}
+
+runTest("snipasteCategoryPinToggleAndDigitToolMapping") {
+    try expect(!PinInteractionLogic.nextClickThroughAllState(totalPins: 0, clickThroughCount: 0), "0 pins should not enable click-through")
+    try expect(PinInteractionLogic.nextClickThroughAllState(totalPins: 3, clickThroughCount: 0), "3 interactive pins should turn click-through ON")
+    try expect(PinInteractionLogic.nextClickThroughAllState(totalPins: 3, clickThroughCount: 1), "mixed pins should turn all click-through ON")
+    try expect(!PinInteractionLogic.nextClickThroughAllState(totalPins: 3, clickThroughCount: 3), "all click-through pins should toggle OFF")
+
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "1", mosaicUsesBlur: false) == .rectangle, "1 -> rectangle")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "2", mosaicUsesBlur: false) == .ellipse, "2 -> ellipse")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "3", mosaicUsesBlur: false) == .arrow, "3 -> arrow")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "4", mosaicUsesBlur: false) == .pen, "4 -> pen")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "5", mosaicUsesBlur: false) == .highlighter, "5 -> highlighter")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "6", mosaicUsesBlur: false) == .mosaic, "6 -> mosaic")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "6", mosaicUsesBlur: true) == .blur, "6 (blur mode) -> blur")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "7", mosaicUsesBlur: false) == .text, "7 -> text")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "8", mosaicUsesBlur: false) == .stepNumber, "8 -> stepNumber")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "9", mosaicUsesBlur: false) == nil, "9 should be unmapped")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "0", mosaicUsesBlur: false) == nil, "0 should be unmapped")
+    try expect(SelectionGeometry.annotationTool(forDigitKey: "a", mosaicUsesBlur: false) == nil, "a should be unmapped")
 }
 
 print("Summary: \(passed) passed, \(failed) failed")

@@ -9,6 +9,10 @@ import UniformTypeIdentifiers
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = AppPreferences.shared
     private let trafficLightGuard = WeComTrafficLightGuard()
+    private let captureHistory = CaptureHistoryStore(maxCount: 20)
+    private var lastCaptureSelection: (displayID: CGDirectDisplayID, rect: CGRect)?
+    private var delayedCaptureWorkItem: DispatchWorkItem?
+    private var delayedCountdownRemaining: Int = 0
     private var statusItem: NSStatusItem!
     private var hotKeyManager: HotKeyManager!
     private var settingsController: SettingsWindowController?
@@ -30,27 +34,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        PinWindowManager.shared.onCountChanged = { [weak self] in
+        PinWindowManager.shared.onStateChanged = { [weak self] in
             guard let self, let menu = self.statusItem.menu else { return }
             self.rebuildMenu(menu)
         }
 
-        hotKeyManager = HotKeyManager { [weak self] in
-            self?.triggerSmartCapture()
+        hotKeyManager = HotKeyManager { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .capture:
+                self.triggerSmartCapture(disableQRLogin: false)
+            case .captureOnly:
+                self.triggerSmartCapture(disableQRLogin: true)
+            case .delayedCapture:
+                self.triggerDelayedCapture()
+            case .repeatLastCapture:
+                self.triggerRepeatLastCapture()
+            case .pasteToPin:
+                self.triggerPasteToPin()
+            case .toggleHidePins:
+                self.triggerToggleHidePins()
+            case .toggleClickThroughPins:
+                self.triggerToggleClickThroughPins()
+            case .closeAllPins:
+                PinWindowManager.shared.closeAll()
+            case .openPreferences:
+                self.ensureSettingsController().showAndFocus(focusCustomChat: false)
+            }
         }
-        if !hotKeyManager.register(prefs.hotKey) {
-            statusText = "⚠️ 快捷键 \(prefs.hotKey.displayString) 冲突，请在偏好设置修改"
+
+        var conflicts: [String] = []
+        for action in HotKeyAction.allCases {
+            guard let spec = prefs.hotKey(for: action) else { continue }
+            if !hotKeyManager.register(spec, for: action) {
+                conflicts.append("\(action.displayName)(\(spec.displayString))")
+            }
+        }
+        if !conflicts.isEmpty {
+            let summary = conflicts.joined(separator: "、")
+            statusText = "⚠️ 快捷键冲突：\(summary)"
             Notifier.shared.notify(
                 title: "快捷键注册冲突",
-                body: "「\(prefs.hotKey.displayString)」已被其他应用占用，请在偏好设置中更换。"
+                body: "以下快捷键已被占用：\(summary)，请在偏好设置中更换。"
             )
         }
+
         syncTrafficLightGuard()
         rebuildMenu(menu)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelDelayedCapture()
         trafficLightGuard.stop()
+        captureHistory.clear()
     }
 
     private func syncTrafficLightGuard() {
@@ -63,6 +99,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         rebuildMenu(menu)
+    }
+
+    private func shortcutSuffix(for action: HotKeyAction) -> String {
+        guard let spec = prefs.hotKey(for: action) else { return "" }
+        return "（\(spec.displayString)）"
     }
 
     private func rebuildMenu(_ menu: NSMenu) {
@@ -78,12 +119,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if isTestingChat {
             smartTitle = "正在查找会话…"
         } else {
-            smartTitle = "框选截图 / 扫码登录（\(prefs.hotKey.displayString)）"
+            smartTitle = "框选截图 / 扫码登录\(shortcutSuffix(for: .capture))"
         }
         let smartItem = NSMenuItem(title: smartTitle, action: #selector(onSelectSmartCapture), keyEquivalent: "")
         smartItem.target = self
         smartItem.isEnabled = !isBusy && overlayController == nil
         menu.addItem(smartItem)
+
+        let captureOnlyItem = NSMenuItem(
+            title: "仅框选截图\(shortcutSuffix(for: .captureOnly))",
+            action: #selector(onSelectCaptureOnly),
+            keyEquivalent: ""
+        )
+        captureOnlyItem.target = self
+        captureOnlyItem.isEnabled = !isBusy && overlayController == nil
+        menu.addItem(captureOnlyItem)
+
+        let delayedTitle = delayedCountdownRemaining > 0
+            ? "取消延时截屏（剩余 \(delayedCountdownRemaining) 秒）\(shortcutSuffix(for: .delayedCapture))"
+            : "延时截屏（\(prefs.delayedCaptureSeconds) 秒）\(shortcutSuffix(for: .delayedCapture))"
+        let delayedItem = NSMenuItem(title: delayedTitle, action: #selector(onSelectDelayedCapture), keyEquivalent: "")
+        delayedItem.target = self
+        delayedItem.isEnabled = delayedCountdownRemaining > 0 || (!isBusy && overlayController == nil)
+        menu.addItem(delayedItem)
+
+        let repeatItem = NSMenuItem(
+            title: "重复上次选区截屏\(shortcutSuffix(for: .repeatLastCapture))",
+            action: #selector(onSelectRepeatLastCapture),
+            keyEquivalent: ""
+        )
+        repeatItem.target = self
+        repeatItem.isEnabled = lastCaptureSelection != nil && !isBusy && overlayController == nil
+        menu.addItem(repeatItem)
+
+        let pastePinItem = NSMenuItem(
+            title: "剪贴板贴图\(shortcutSuffix(for: .pasteToPin))",
+            action: #selector(onSelectPasteToPin),
+            keyEquivalent: ""
+        )
+        pastePinItem.target = self
+        menu.addItem(pastePinItem)
 
         let screenCapGranted = ScreenCaptureService.hasScreenRecordingPermission()
         if !screenCapGranted {
@@ -95,9 +170,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let pinCount = PinWindowManager.shared.count
         if pinCount > 0 {
-            let closePinsItem = NSMenuItem(title: "关闭全部桌面贴图（\(pinCount) 张）", action: #selector(onCloseAllPins), keyEquivalent: "")
+            let hidden = PinWindowManager.shared.areAllHidden
+            let hideKey = prefs.toggleHidePinsHotKey.map { " · \($0.displayString)" } ?? ""
+            let hideTitle = hidden
+                ? "显示全部桌面贴图（\(pinCount) 张\(hideKey)）"
+                : "隐藏全部桌面贴图（\(pinCount) 张\(hideKey)）"
+            let toggleHideItem = NSMenuItem(title: hideTitle, action: #selector(onToggleHideAllPins), keyEquivalent: "")
+            toggleHideItem.target = self
+            menu.addItem(toggleHideItem)
+
+            let ctCount = PinWindowManager.shared.clickThroughCount
+            let toggleCTItem = NSMenuItem(
+                title: "切换全部贴图鼠标穿透\(shortcutSuffix(for: .toggleClickThroughPins))",
+                action: #selector(onToggleClickThroughPins),
+                keyEquivalent: ""
+            )
+            toggleCTItem.target = self
+            menu.addItem(toggleCTItem)
+            if ctCount > 0 {
+                let disableCTItem = NSMenuItem(
+                    title: "取消全部鼠标穿透（\(ctCount) 张）",
+                    action: #selector(onDisableAllClickThrough),
+                    keyEquivalent: ""
+                )
+                disableCTItem.target = self
+                menu.addItem(disableCTItem)
+            }
+
+            let closePinsItem = NSMenuItem(
+                title: "关闭全部桌面贴图（\(pinCount) 张）\(shortcutSuffix(for: .closeAllPins))",
+                action: #selector(onCloseAllPins),
+                keyEquivalent: ""
+            )
             closePinsItem.target = self
             menu.addItem(closePinsItem)
+        }
+
+        // In-memory screenshot history submenu
+        if !captureHistory.isEmpty {
+            let historyMenu = NSMenu()
+            let fmt = DateFormatter()
+            fmt.dateFormat = "HH:mm:ss"
+            for (idx, entry) in captureHistory.entries.enumerated() {
+                let title = "\(idx + 1). \(fmt.string(from: entry.timestamp))  (\(entry.renderedImage.width)×\(entry.renderedImage.height))"
+                let item = NSMenuItem(title: title, action: #selector(onRepinHistory(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = idx
+                historyMenu.addItem(item)
+            }
+            historyMenu.addItem(.separator())
+            let clearItem = NSMenuItem(title: "清空截图历史", action: #selector(onClearHistory), keyEquivalent: "")
+            clearItem.target = self
+            historyMenu.addItem(clearItem)
+
+            let historyRoot = NSMenuItem(title: "最近截图（\(captureHistory.count)）", action: nil, keyEquivalent: "")
+            historyRoot.submenu = historyMenu
+            menu.addItem(historyRoot)
         }
 
         menu.addItem(.separator())
@@ -119,7 +247,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         chatRoot.submenu = chatMenu
         menu.addItem(chatRoot)
 
-        let prefsItem = NSMenuItem(title: "偏好设置…", action: #selector(onOpenSettings), keyEquivalent: ",")
+        let prefsItem = NSMenuItem(
+            title: "偏好设置…\(shortcutSuffix(for: .openPreferences))",
+            action: #selector(onOpenSettings),
+            keyEquivalent: ","
+        )
         prefsItem.target = self
         menu.addItem(prefsItem)
 
@@ -155,6 +287,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let controller = SettingsWindowController(
             prefs: prefs,
             hotKeyManager: hotKeyManager,
+            historyCountProvider: { [weak self] in self?.captureHistory.count ?? 0 },
+            onClearHistory: { [weak self] in
+                self?.captureHistory.clear()
+                if let menu = self?.statusItem.menu {
+                    self?.rebuildMenu(menu)
+                }
+            },
             onSettingsChanged: { [weak self] in
                 guard let self else { return }
                 self.syncTrafficLightGuard()
@@ -175,16 +314,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return controller
     }
 
-    @objc private func onSelectSmartCapture() {
-        triggerSmartCapture()
+    @objc private func onSelectSmartCapture() { triggerSmartCapture(disableQRLogin: false) }
+    @objc private func onSelectCaptureOnly() { triggerSmartCapture(disableQRLogin: true) }
+    @objc private func onSelectDelayedCapture() { triggerDelayedCapture() }
+    @objc private func onSelectRepeatLastCapture() { triggerRepeatLastCapture() }
+    @objc private func onSelectPasteToPin() { triggerPasteToPin() }
+    @objc private func onSelectLegacyLogin() { triggerLegacyQRLogin() }
+    @objc private func onToggleHideAllPins() { triggerToggleHidePins() }
+    @objc private func onToggleClickThroughPins() { triggerToggleClickThroughPins() }
+    @objc private func onDisableAllClickThrough() { PinWindowManager.shared.disableAllClickThrough() }
+    @objc private func onCloseAllPins() { PinWindowManager.shared.closeAll() }
+
+    @objc private func onRepinHistory(_ sender: NSMenuItem) {
+        guard let entry = captureHistory.entry(at: sender.tag) else { return }
+        let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let size = entry.selectionRect.size
+        let origin = NSPoint(
+            x: round(screenFrame.midX - size.width * 0.5),
+            y: round(screenFrame.midY - size.height * 0.5)
+        )
+        pinImage(entry.renderedImage, screenRect: CGRect(origin: origin, size: size), sourceText: nil)
     }
 
-    @objc private func onSelectLegacyLogin() {
-        triggerLegacyQRLogin()
-    }
-
-    @objc private func onCloseAllPins() {
-        PinWindowManager.shared.closeAll()
+    @objc private func onClearHistory() {
+        captureHistory.clear()
+        statusText = "状态：已清空截图历史"
+        flashIcon("trash")
     }
 
     @objc private func onSelectChat(_ sender: NSMenuItem) {
@@ -221,9 +376,135 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    // MARK: - Unified Smart Capture (Route B)
+    // MARK: - Clipboard Paste to Pin & Hide Toggle
 
-    private func triggerSmartCapture() {
+    private func triggerPasteToPin() {
+        guard let item = ClipboardPinService.readCurrentPasteboard() else {
+            statusText = "剪贴板为空或无支持的内容"
+            flashIcon("exclamationmark.circle")
+            Notifier.shared.notify(
+                title: "无法从剪贴板贴图",
+                body: "剪贴板中未检测到图片、图片文件、色值或文本。"
+            )
+            return
+        }
+
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        let size = item.logicalSize
+        var x = round(mouse.x - size.width * 0.5)
+        var y = round(mouse.y - size.height * 0.5)
+        if let frame = screen?.visibleFrame {
+            x = min(max(frame.minX + 8, x), frame.maxX - size.width - 8)
+            y = min(max(frame.minY + 8, y), frame.maxY - size.height - 8)
+        }
+        pinImage(item.image, screenRect: CGRect(origin: CGPoint(x: x, y: y), size: size), sourceText: item.sourceText)
+        statusText = "状态：已将剪贴板内容钉在桌面"
+        flashIcon("pin.fill")
+    }
+
+    private func triggerToggleHidePins() {
+        guard PinWindowManager.shared.count > 0 else { return }
+        PinWindowManager.shared.toggleHideAll()
+        statusText = PinWindowManager.shared.areAllHidden ? "状态：已隐藏全部贴图" : "状态：已恢复显示全部贴图"
+        flashIcon(PinWindowManager.shared.areAllHidden ? "eye.slash" : "eye")
+    }
+
+    private func triggerToggleClickThroughPins() {
+        guard PinWindowManager.shared.count > 0 else { return }
+        let enabled = PinWindowManager.shared.toggleAllClickThrough()
+        statusText = enabled ? "状态：已开启全部贴图鼠标穿透" : "状态：已取消全部贴图鼠标穿透"
+        flashIcon(enabled ? "hand.tap.fill" : "hand.tap")
+    }
+
+    private func triggerDelayedCapture() {
+        if delayedCountdownRemaining > 0 {
+            cancelDelayedCapture()
+            statusText = "状态：已取消延时截屏"
+            setStatusIcon("qrcode.viewfinder", tooltip: "企微登录助手")
+            return
+        }
+        guard !isBusy, overlayController == nil else { return }
+        guard ScreenCaptureService.hasScreenRecordingPermission() else {
+            ScreenCaptureService.requestScreenRecordingPermission()
+            statusText = "状态：需要屏幕录制权限"
+            flashIcon("exclamationmark.triangle")
+            return
+        }
+        delayedCountdownRemaining = prefs.delayedCaptureSeconds
+        scheduleDelayedTick()
+    }
+
+    private func scheduleDelayedTick() {
+        delayedCaptureWorkItem?.cancel()
+        guard delayedCountdownRemaining > 0 else {
+            triggerSmartCapture(disableQRLogin: true)
+            return
+        }
+        statusText = "延时截屏：\(delayedCountdownRemaining)s…"
+        setStatusIcon("timer", tooltip: statusText)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.delayedCountdownRemaining -= 1
+            self.scheduleDelayedTick()
+        }
+        delayedCaptureWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    private func cancelDelayedCapture() {
+        delayedCaptureWorkItem?.cancel()
+        delayedCaptureWorkItem = nil
+        delayedCountdownRemaining = 0
+    }
+
+    private func triggerRepeatLastCapture() {
+        guard let last = lastCaptureSelection else {
+            statusText = "还没有可重复的上次截图选区"
+            flashIcon("exclamationmark.circle")
+            Notifier.shared.notify(title: "无法重复上次截屏", body: "请先完成一次普通框选截图。")
+            return
+        }
+        triggerSmartCapture(disableQRLogin: true, initialSelection: last)
+    }
+
+    private func pinImage(_ image: CGImage, screenRect: CGRect, sourceText: String?) {
+        PinWindowManager.shared.pin(
+            image: image,
+            screenRect: screenRect,
+            sourceText: sourceText,
+            doubleClickActionProvider: { [weak self] in
+                self?.prefs.pinDoubleClickAction ?? .close
+            },
+            onCopy: { [weak self] img in
+                self?.copyImageToPasteboard(img)
+            },
+            onCopyText: { [weak self] text in
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                self?.statusText = "状态：已复制原文本"
+                self?.flashIcon("checkmark.circle")
+            },
+            onOCR: { [weak self] img in
+                self?.performOCRAndCopy(img)
+            },
+            onSave: { [weak self] img in
+                self?.saveImageWithPanel(img)
+            },
+            onQuickSave: { [weak self] img in
+                self?.saveImageQuick(img)
+            }
+        )
+    }
+
+    // MARK: - Unified Smart Capture
+
+    private func triggerSmartCapture(
+        disableQRLogin: Bool = false,
+        initialSelection: (displayID: CGDirectDisplayID, rect: CGRect)? = nil
+    ) {
+        cancelDelayedCapture()
         guard !isBusy, overlayController == nil else { return }
 
         guard ScreenCaptureService.hasScreenRecordingPermission() else {
@@ -240,7 +521,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let previousFrontApp = (frontApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier) ? nil : frontApp
 
-        // Block repeated hotkeys while the asynchronous snapshot is still being prepared.
         isRunning = true
         resetIconWorkItem?.cancel()
         setStatusIcon("hourglass", tooltip: "正在准备框选")
@@ -249,10 +529,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defer { self.isRunning = false }
             do {
                 let displays = try await ScreenCaptureService.captureAllDisplays()
+                let windowRects = WindowSnapProvider.snapshotWindowsByDisplay(displays: displays)
+                let primaryHeight = WindowSnapProvider.primaryDisplayHeight()
                 self.overlayController = SelectionOverlayController(
                     displays: displays,
+                    windowRectsByDisplay: windowRects,
+                    primaryDisplayHeight: primaryHeight,
+                    enableAXElementSnap: self.prefs.enableAXElementSnap,
+                    historyStore: self.captureHistory,
                     allowedHosts: self.prefs.allowedHostsSet,
                     autoLoginOnQR: self.prefs.autoLoginOnQR,
+                    disableQRLogin: disableQRLogin,
+                    initialSelection: initialSelection,
                     onComplete: { [weak self] action in
                         guard let self else { return }
                         self.overlayController = nil
@@ -260,7 +548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.handleOverlayAction(action, previousFrontApp: previousFrontApp)
                     }
                 )
-                self.setStatusIcon("viewfinder", tooltip: "拖动框选，按 Esc 取消")
+                self.setStatusIcon("viewfinder", tooltip: "拖动框选 / 单击吸附窗口，按 Esc 取消")
             } catch {
                 let safeMsg = URLValidator.redactSensitive(error.localizedDescription)
                 self.statusText = "失败：\(String(safeMsg.prefix(40)))"
@@ -285,31 +573,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             startBackgroundWeComLogin(url: url, previousFrontApp: previousFrontApp)
 
-        case .pin(let image, let screenRect):
-            PinWindowManager.shared.pin(
-                image: image,
-                screenRect: screenRect,
-                onCopy: { [weak self] img in
-                    self?.copyImageToPasteboard(img)
-                },
-                onOCR: { [weak self] img in
-                    self?.performOCRAndCopy(img)
-                },
-                onSave: { [weak self] img in
-                    self?.saveImageWithPanel(img)
-                }
-            )
+        case .copyColor(let text):
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            statusText = "状态：已复制色值 \(text)"
+            flashIcon("eyedropper.halffull")
+
+        case .pin(let image, let screenRect, let historyEntry):
+            if let entry = historyEntry {
+                captureHistory.record(entry, isWeComQR: false)
+                lastCaptureSelection = (displayID: entry.displayID, rect: entry.selectionRect)
+            }
+            pinImage(image, screenRect: screenRect, sourceText: nil)
             statusText = "状态：已钉在桌面"
             flashIcon("pin.fill")
 
-        case .copyImage(let image):
+        case .copyImage(let image, let historyEntry):
+            if let entry = historyEntry {
+                captureHistory.record(entry, isWeComQR: false)
+                lastCaptureSelection = (displayID: entry.displayID, rect: entry.selectionRect)
+            }
             copyImageToPasteboard(image)
 
-        case .ocr(let image):
+        case .ocr(let image, let historyEntry):
+            if let entry = historyEntry {
+                captureHistory.record(entry, isWeComQR: false)
+                lastCaptureSelection = (displayID: entry.displayID, rect: entry.selectionRect)
+            }
             performOCRAndCopy(image)
 
-        case .save(let image):
+        case .save(let image, let historyEntry):
+            if let entry = historyEntry {
+                captureHistory.record(entry, isWeComQR: false)
+                lastCaptureSelection = (displayID: entry.displayID, rect: entry.selectionRect)
+            }
             saveImageWithPanel(image)
+
+        case .quickSave(let image, let historyEntry):
+            if let entry = historyEntry {
+                captureHistory.record(entry, isWeComQR: false)
+                lastCaptureSelection = (displayID: entry.displayID, rect: entry.selectionRect)
+            }
+            saveImageQuick(image)
         }
     }
 
@@ -436,7 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: - Image / OCR / Clipboard Helpers
+    // MARK: - Image / OCR / Clipboard / Save Helpers
 
     private func copyImageToPasteboard(_ cgImage: CGImage) {
         let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
@@ -478,29 +784,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func encodeImage(_ cgImage: CGImage, format: CaptureImageFormat) -> Data? {
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        switch format {
+        case .png:
+            return rep.representation(using: .png, properties: [:])
+        case .jpeg:
+            return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.90])
+        }
+    }
+
     private func saveImageWithPanel(_ cgImage: CGImage) {
+        let format = prefs.defaultSaveFormat
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let defaultName = "截图-\(formatter.string(from: Date())).png"
+        let defaultName = "截图-\(formatter.string(from: Date())).\(format.fileExtension)"
 
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
+        panel.allowedContentTypes = format == .jpeg ? [.jpeg, .png] : [.png, .jpeg]
         panel.nameFieldStringValue = defaultName
         panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: prefs.quickSaveDirectoryPath)
         NSApp.activate(ignoringOtherApps: true)
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        guard let pngData = rep.representation(using: .png, properties: [:]) else {
-            Notifier.shared.notify(title: "保存失败", body: "PNG 编码失败。")
+        let ext = url.pathExtension.lowercased()
+        let actualFormat: CaptureImageFormat = (ext == "jpg" || ext == "jpeg") ? .jpeg : .png
+        guard let data = encodeImage(cgImage, format: actualFormat) else {
+            Notifier.shared.notify(title: "保存失败", body: "图片编码失败。")
             return
         }
         do {
-            try pngData.write(to: url, options: .atomic)
+            try data.write(to: url, options: .atomic)
             statusText = "已保存：\(url.lastPathComponent)"
             flashIcon("checkmark.circle")
         } catch {
             Notifier.shared.notify(title: "保存失败", body: error.localizedDescription)
+        }
+    }
+
+    private func saveImageQuick(_ cgImage: CGImage) {
+        let format = prefs.defaultSaveFormat
+        let dirURL = URL(fileURLWithPath: prefs.quickSaveDirectoryPath, isDirectory: true)
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        } catch {
+            Notifier.shared.notify(title: "快速保存失败", body: "无法创建目录：\(error.localizedDescription)")
+            return
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let baseName = "截图-\(formatter.string(from: Date()))"
+        var targetURL = dirURL.appendingPathComponent("\(baseName).\(format.fileExtension)")
+        var suffix = 2
+        while fm.fileExists(atPath: targetURL.path) && suffix < 1000 {
+            targetURL = dirURL.appendingPathComponent("\(baseName)-\(suffix).\(format.fileExtension)")
+            suffix += 1
+        }
+
+        guard let data = encodeImage(cgImage, format: format) else {
+            Notifier.shared.notify(title: "快速保存失败", body: "图片编码失败。")
+            return
+        }
+        do {
+            try data.write(to: targetURL, options: .atomic)
+            statusText = "已快存：\(targetURL.lastPathComponent)"
+            flashIcon("checkmark.circle")
+            Notifier.shared.notify(
+                title: "已快速保存",
+                body: "\(targetURL.lastPathComponent)"
+            )
+        } catch {
+            Notifier.shared.notify(title: "快速保存失败", body: error.localizedDescription)
         }
     }
 

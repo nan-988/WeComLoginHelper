@@ -6,8 +6,9 @@ import SwiftUI
 @preconcurrency import WeComLoginCore
 
 private enum SettingsTab: String, CaseIterable, Identifiable {
-    case general = "常用设置"
-    case security = "安全与权限"
+    case general = "通用与快捷键"
+    case capture = "截图与贴图"
+    case wecom = "企微登录"
     var id: String { rawValue }
 }
 
@@ -15,14 +16,38 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 private final class SettingsViewModel: ObservableObject {
     private let prefs: AppPreferences
     private let hotKeyManager: HotKeyManager
+    private let historyCountProvider: () -> Int
+    private let onClearHistory: () -> Void
     private let onSettingsChanged: () -> Void
     private let tryBeginWeComLocate: () -> Bool
     private let endWeComLocate: () -> Void
     private var keyMonitor: Any?
+    private var flagsMonitor: Any?
+    private let recorderDoubleTap = DoubleTapModifierDetector()
 
     @Published var selectedTab: SettingsTab = .general
     @Published var focusCustomChatTrigger: UUID?
 
+    // Hotkeys
+    @Published var hotKeyDisplays: [HotKeyAction: String] = [:]
+    @Published var recordingAction: HotKeyAction?
+    @Published var shortcutStatusMessage: String = ""
+    @Published var shortcutStatusIsError: Bool = false
+
+    // General
+    @Published var autoLoginOnQR: Bool = true
+    @Published var launchAtLogin: Bool = false
+    @Published var launchStatusMessage: String = ""
+
+    // Capture & Pin
+    @Published var enableAXElementSnap: Bool = false
+    @Published var delayedCaptureSeconds: Int = 3
+    @Published var pinDoubleClickAction: PinDoubleClickAction = .close
+    @Published var quickSaveDirectoryPath: String = ""
+    @Published var defaultSaveFormat: CaptureImageFormat = .png
+    @Published var historyCount: Int = 0
+
+    // WeCom Chat
     @Published var chatOptions: [String] = []
     @Published var selectedChat: String = ""
     @Published var customChatInput: String = ""
@@ -30,36 +55,33 @@ private final class SettingsViewModel: ObservableObject {
     @Published var chatStatusMessage: String = ""
     @Published var chatStatusIsError: Bool = false
 
-    @Published var hotKeyDisplay: String = ""
-    @Published var isRecordingShortcut: Bool = false
-    @Published var shortcutStatusMessage: String = ""
-    @Published var shortcutStatusIsError: Bool = false
-
-    @Published var autoLoginOnQR: Bool = true
+    // WeCom Behavior
     @Published var autoConfirm: Bool = true
     @Published var closeConfirmWindow: Bool = true
     @Published var restoreChat: Bool = true
     @Published var keepHiddenAfter: Bool = false
     @Published var interceptWeComCloseToHide: Bool = false
-    @Published var launchAtLogin: Bool = false
-    @Published var launchStatusMessage: String = ""
 
+    // Hosts & Permissions
     @Published var allowedHostsInput: String = ""
     @Published var trustedConfirmHostsInput: String = ""
     @Published var hostsStatusMessage: String = ""
-
     @Published var isAccessibilityTrusted: Bool = false
     @Published var isScreenRecordingGranted: Bool = false
 
     init(
         prefs: AppPreferences,
         hotKeyManager: HotKeyManager,
+        historyCountProvider: @escaping () -> Int,
+        onClearHistory: @escaping () -> Void,
         onSettingsChanged: @escaping () -> Void,
         tryBeginWeComLocate: @escaping () -> Bool,
         endWeComLocate: @escaping () -> Void
     ) {
         self.prefs = prefs
         self.hotKeyManager = hotKeyManager
+        self.historyCountProvider = historyCountProvider
+        self.onClearHistory = onClearHistory
         self.onSettingsChanged = onSettingsChanged
         self.tryBeginWeComLocate = tryBeginWeComLocate
         self.endWeComLocate = endWeComLocate
@@ -71,21 +93,31 @@ private final class SettingsViewModel: ObservableObject {
         selectedChat = prefs.targetChat
         customChatInput = prefs.targetChat
 
-        if !isRecordingShortcut {
-            hotKeyDisplay = prefs.hotKey.displayString
+        for action in HotKeyAction.allCases {
+            if recordingAction != action {
+                hotKeyDisplays[action] = prefs.hotKey(for: action)?.displayString ?? "未设置"
+            }
         }
 
         autoLoginOnQR = prefs.autoLoginOnQR
+        launchAtLogin = (SMAppService.mainApp.status == .enabled)
+
+        enableAXElementSnap = prefs.enableAXElementSnap
+        delayedCaptureSeconds = prefs.delayedCaptureSeconds
+        pinDoubleClickAction = prefs.pinDoubleClickAction
+        quickSaveDirectoryPath = prefs.quickSaveDirectoryPath
+        defaultSaveFormat = prefs.defaultSaveFormat
+        historyCount = historyCountProvider()
+
         autoConfirm = prefs.autoConfirm
         closeConfirmWindow = prefs.closeConfirmWindow
         restoreChat = prefs.restoreChat
         keepHiddenAfter = prefs.keepHiddenAfter
         interceptWeComCloseToHide = prefs.interceptWeComCloseToHide
-        launchAtLogin = (SMAppService.mainApp.status == .enabled)
 
         allowedHostsInput = prefs.allowedHostsText
         trustedConfirmHostsInput = prefs.trustedConfirmHostsText
-        updateDefaultHostsSummary()
+        updateHostsSummary(prefix: "当前生效")
 
         refreshPermissions()
     }
@@ -95,7 +127,267 @@ private final class SettingsViewModel: ObservableObject {
         isScreenRecordingGranted = ScreenCaptureService.hasScreenRecordingPermission()
     }
 
-    // MARK: - Chat
+    // MARK: - Shortcuts (4 optional slots, Snipaste-style permissive)
+
+    func display(for action: HotKeyAction) -> String {
+        hotKeyDisplays[action] ?? prefs.hotKey(for: action)?.displayString ?? "未设置"
+    }
+
+    func isBound(_ action: HotKeyAction) -> Bool {
+        prefs.hotKey(for: action) != nil
+    }
+
+    func toggleRecordShortcut(for action: HotKeyAction) {
+        if recordingAction == action {
+            stopRecordingShortcut(restorePrevious: true)
+            shortcutStatusMessage = "已取消修改"
+            shortcutStatusIsError = false
+            return
+        }
+        if recordingAction != nil {
+            stopRecordingShortcut(restorePrevious: true)
+        }
+        startRecordingShortcut(for: action)
+    }
+
+    func clearShortcut(for action: HotKeyAction) {
+        if recordingAction != nil {
+            stopRecordingShortcut(restorePrevious: true)
+        }
+        hotKeyManager.unregister(action: action)
+        prefs.setHotKey(nil, for: action)
+        hotKeyDisplays[action] = "未设置"
+        shortcutStatusMessage = "已清除「\(action.displayName)」快捷键"
+        shortcutStatusIsError = false
+        onSettingsChanged()
+    }
+
+    func resetShortcut(for action: HotKeyAction) {
+        if recordingAction != nil {
+            stopRecordingShortcut(restorePrevious: true)
+        }
+        guard let spec = action.defaultSpec else {
+            hotKeyManager.unregister(action: action)
+            prefs.setHotKey(nil, for: action)
+            hotKeyDisplays[action] = "未设置"
+            shortcutStatusMessage = "已恢复「\(action.displayName)」默认状态（未设置）"
+            shortcutStatusIsError = false
+            onSettingsChanged()
+            return
+        }
+        if let conflict = HotKeySpec.conflict(for: spec, action: action, in: prefs.allHotKeys) {
+            shortcutStatusMessage = "默认键 \(spec.displayString) 与「\(conflict.displayName)」冲突"
+            shortcutStatusIsError = true
+            return
+        }
+        if hotKeyManager.register(spec, for: action) {
+            prefs.setHotKey(spec, for: action)
+            hotKeyDisplays[action] = spec.displayString
+            shortcutStatusMessage = "已恢复「\(action.displayName)」默认快捷键 \(spec.displayString)"
+            shortcutStatusIsError = false
+            onSettingsChanged()
+        } else {
+            hotKeyDisplays[action] = prefs.hotKey(for: action)?.displayString ?? "未设置"
+            shortcutStatusMessage = "默认快捷键 \(spec.displayString) 被其他软件占用"
+            shortcutStatusIsError = true
+        }
+    }
+
+    func resetAllShortcuts() {
+        if recordingAction != nil {
+            stopRecordingShortcut(restorePrevious: false)
+        }
+        hotKeyManager.unregisterAll()
+        var failed: [String] = []
+        for action in HotKeyAction.allCases {
+            if let spec = action.defaultSpec {
+                if hotKeyManager.register(spec, for: action) {
+                    prefs.setHotKey(spec, for: action)
+                    hotKeyDisplays[action] = spec.displayString
+                } else {
+                    prefs.setHotKey(nil, for: action)
+                    hotKeyDisplays[action] = "未设置"
+                    failed.append("\(action.displayName)(\(spec.displayString))")
+                }
+            } else {
+                prefs.setHotKey(nil, for: action)
+                hotKeyDisplays[action] = "未设置"
+            }
+        }
+        if failed.isEmpty {
+            shortcutStatusMessage = "已恢复全部默认快捷键"
+            shortcutStatusIsError = false
+        } else {
+            shortcutStatusMessage = "已恢复默认；以下被占用未启用：\(failed.joined(separator: "、"))"
+            shortcutStatusIsError = true
+        }
+        onSettingsChanged()
+    }
+
+    func stopRecordingShortcut(restorePrevious: Bool) {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        if let monitor = flagsMonitor {
+            NSEvent.removeMonitor(monitor)
+            flagsMonitor = nil
+        }
+        recorderDoubleTap.reset()
+        hotKeyManager.isPausedForRecording = false
+
+        let prevAction = recordingAction
+        recordingAction = nil
+        if let prevAction {
+            let saved = prefs.hotKey(for: prevAction)
+            hotKeyDisplays[prevAction] = saved?.displayString ?? "未设置"
+            if restorePrevious, let saved {
+                _ = hotKeyManager.register(saved, for: prevAction)
+            }
+        }
+    }
+
+    private func startRecordingShortcut(for action: HotKeyAction) {
+        recordingAction = action
+        hotKeyManager.unregister(action: action)
+        hotKeyManager.isPausedForRecording = true
+        recorderDoubleTap.reset()
+        shortcutStatusMessage = "请按下「\(action.displayName)」的新快捷键（任意组合键、单键、F1–F20 或双击修饰键；Esc 取消）"
+        shortcutStatusIsError = false
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.recordingAction == action else { return event }
+            self.recorderDoubleTap.handleOtherKeyDown()
+
+            let mods = HotKeySpec.carbonModifiers(from: event.modifierFlags)
+            if event.keyCode == 53 && mods == 0 { // Bare Escape cancels recording
+                self.stopRecordingShortcut(restorePrevious: true)
+                self.shortcutStatusMessage = "已取消修改"
+                self.shortcutStatusIsError = false
+                return nil
+            }
+
+            let spec = HotKeySpec(keyCode: UInt32(event.keyCode), carbonModifiers: mods)
+            self.applyRecordedSpec(spec, for: action)
+            return nil
+        }
+
+        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            guard let self, self.recordingAction == action else { return event }
+            let active = DoubleTapModifierDetector.modifiers(from: event.modifierFlags)
+            if let doubleTap = self.recorderDoubleTap.handleFlagsChanged(
+                activeModifiers: active,
+                timestamp: event.timestamp
+            ) {
+                self.applyRecordedSpec(HotKeySpec(doubleTapModifier: doubleTap), for: action)
+            }
+            return event
+        }
+    }
+
+    private func applyRecordedSpec(_ spec: HotKeySpec, for action: HotKeyAction) {
+        if let errMsg = spec.validationError() {
+            shortcutStatusMessage = errMsg
+            shortcutStatusIsError = true
+            return
+        }
+
+        if let conflict = HotKeySpec.conflict(for: spec, action: action, in: prefs.allHotKeys) {
+            shortcutStatusMessage = "「\(spec.displayString)」已分配给「\(conflict.displayName)」，请换一个"
+            shortcutStatusIsError = true
+            return
+        }
+
+        if hotKeyManager.register(spec, for: action) {
+            prefs.setHotKey(spec, for: action)
+            stopRecordingShortcut(restorePrevious: false)
+            hotKeyDisplays[action] = spec.displayString
+            if let hint = spec.cautionHint {
+                shortcutStatusMessage = "已启用「\(action.displayName)」：\(spec.displayString)（\(hint)）"
+            } else {
+                shortcutStatusMessage = "已启用「\(action.displayName)」：\(spec.displayString)"
+            }
+            shortcutStatusIsError = false
+            onSettingsChanged()
+        } else {
+            shortcutStatusMessage = "「\(spec.displayString)」已被其他软件或系统占用，请换一个"
+            shortcutStatusIsError = true
+        }
+    }
+
+    // MARK: - General Toggles
+
+    func setAutoLoginOnQR(_ value: Bool) {
+        autoLoginOnQR = value
+        prefs.autoLoginOnQR = value
+        onSettingsChanged()
+    }
+
+    func setLaunchAtLogin(_ wantEnable: Bool) {
+        do {
+            if wantEnable {
+                try SMAppService.mainApp.register()
+                launchAtLogin = true
+                launchStatusMessage = "已开启开机自动启动"
+            } else {
+                try SMAppService.mainApp.unregister()
+                launchAtLogin = false
+                launchStatusMessage = "已关闭开机自动启动"
+            }
+        } catch {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            launchStatusMessage = "请先将软件拖入「应用程序」文件夹，或在系统设置「登录项」中允许"
+        }
+    }
+
+    // MARK: - Capture & Pin
+
+    func setEnableAXElementSnap(_ value: Bool) {
+        enableAXElementSnap = value
+        prefs.enableAXElementSnap = value
+        onSettingsChanged()
+    }
+
+    func setDelayedCaptureSeconds(_ value: Int) {
+        let clamped = min(10, max(1, value))
+        delayedCaptureSeconds = clamped
+        prefs.delayedCaptureSeconds = clamped
+        onSettingsChanged()
+    }
+
+    func setPinDoubleClickAction(_ action: PinDoubleClickAction) {
+        pinDoubleClickAction = action
+        prefs.pinDoubleClickAction = action
+        onSettingsChanged()
+    }
+
+    func setDefaultSaveFormat(_ format: CaptureImageFormat) {
+        defaultSaveFormat = format
+        prefs.defaultSaveFormat = format
+        onSettingsChanged()
+    }
+
+    func chooseQuickSaveDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: quickSaveDirectoryPath)
+        panel.prompt = "选择目录"
+        if panel.runModal() == .OK, let url = panel.url {
+            quickSaveDirectoryPath = url.path
+            prefs.quickSaveDirectoryPath = url.path
+            onSettingsChanged()
+        }
+    }
+
+    func clearHistory() {
+        onClearHistory()
+        historyCount = historyCountProvider()
+    }
+
+    // MARK: - WeCom Chat & Behavior
 
     func selectChat(_ chat: String) {
         prefs.targetChat = chat
@@ -148,140 +440,11 @@ private final class SettingsViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Shortcut
-
-    func toggleRecordShortcut() {
-        if isRecordingShortcut {
-            stopRecordingShortcut(restorePrevious: true)
-            shortcutStatusMessage = "已取消修改"
-            shortcutStatusIsError = false
-            return
-        }
-        startRecordingShortcut()
-    }
-
-    func resetShortcut() {
-        stopRecordingShortcut(restorePrevious: false)
-        let spec = HotKeySpec.defaultShortcut
-        if hotKeyManager.register(spec) {
-            prefs.hotKey = spec
-            hotKeyDisplay = spec.displayString
-            shortcutStatusMessage = "已恢复默认快捷键 \(spec.displayString)"
-            shortcutStatusIsError = false
-            onSettingsChanged()
-        } else {
-            hotKeyDisplay = prefs.hotKey.displayString
-            shortcutStatusMessage = "默认快捷键被占用，已保留 \(prefs.hotKey.displayString)"
-            shortcutStatusIsError = true
-        }
-    }
-
-    func stopRecordingShortcut(restorePrevious: Bool) {
-        if let monitor = keyMonitor {
-            NSEvent.removeMonitor(monitor)
-            keyMonitor = nil
-        }
-        isRecordingShortcut = false
-        hotKeyDisplay = prefs.hotKey.displayString
-        if restorePrevious {
-            _ = hotKeyManager.register(prefs.hotKey)
-        }
-    }
-
-    private func startRecordingShortcut() {
-        isRecordingShortcut = true
-        hotKeyManager.unregister()
-        shortcutStatusMessage = "请按下你想用的组合键（需包含 ⌘ / ⌥ / ⌃，按 Esc 取消）"
-        shortcutStatusIsError = false
-
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isRecordingShortcut else { return event }
-            if event.keyCode == 53 { // Escape
-                self.stopRecordingShortcut(restorePrevious: true)
-                self.shortcutStatusMessage = "已取消修改"
-                self.shortcutStatusIsError = false
-                return nil
-            }
-
-            let mods = HotKeySpec.carbonModifiers(from: event.modifierFlags)
-            let spec = HotKeySpec(keyCode: UInt32(event.keyCode), carbonModifiers: mods)
-            if let errMsg = spec.validationError() {
-                self.shortcutStatusMessage = errMsg
-                self.shortcutStatusIsError = true
-                return nil
-            }
-
-            if self.hotKeyManager.register(spec) {
-                self.prefs.hotKey = spec
-                self.stopRecordingShortcut(restorePrevious: false)
-                self.hotKeyDisplay = spec.displayString
-                self.shortcutStatusMessage = "已启用新快捷键：\(spec.displayString)"
-                self.shortcutStatusIsError = false
-                self.onSettingsChanged()
-            } else {
-                self.shortcutStatusMessage = "「\(spec.displayString)」已被其他软件占用，请换一个"
-                self.shortcutStatusIsError = true
-            }
-            return nil
-        }
-    }
-
-    // MARK: - Behavior Toggles
-
-    func setAutoLoginOnQR(_ value: Bool) {
-        autoLoginOnQR = value
-        prefs.autoLoginOnQR = value
-        onSettingsChanged()
-    }
-
-    func setAutoConfirm(_ value: Bool) {
-        autoConfirm = value
-        prefs.autoConfirm = value
-        onSettingsChanged()
-    }
-
-    func setCloseConfirmWindow(_ value: Bool) {
-        closeConfirmWindow = value
-        prefs.closeConfirmWindow = value
-        onSettingsChanged()
-    }
-
-    func setRestoreChat(_ value: Bool) {
-        restoreChat = value
-        prefs.restoreChat = value
-        onSettingsChanged()
-    }
-
-    func setKeepHiddenAfter(_ value: Bool) {
-        keepHiddenAfter = value
-        prefs.keepHiddenAfter = value
-        onSettingsChanged()
-    }
-
-    func setInterceptWeComCloseToHide(_ value: Bool) {
-        interceptWeComCloseToHide = value
-        prefs.interceptWeComCloseToHide = value
-        onSettingsChanged()
-    }
-
-    func setLaunchAtLogin(_ wantEnable: Bool) {
-        do {
-            if wantEnable {
-                try SMAppService.mainApp.register()
-                launchAtLogin = true
-                launchStatusMessage = "已开启开机自动启动"
-            } else {
-                try SMAppService.mainApp.unregister()
-                launchAtLogin = false
-                launchStatusMessage = "已关闭开机自动启动"
-            }
-        } catch {
-            launchAtLogin = (SMAppService.mainApp.status == .enabled)
-            launchStatusMessage = "请先将软件拖入「应用程序」文件夹，或在系统设置「登录项」中允许"
-        }
-    }
-
-    // MARK: - Hosts & Permissions
+    func setAutoConfirm(_ value: Bool) { autoConfirm = value; prefs.autoConfirm = value; onSettingsChanged() }
+    func setCloseConfirmWindow(_ value: Bool) { closeConfirmWindow = value; prefs.closeConfirmWindow = value; onSettingsChanged() }
+    func setRestoreChat(_ value: Bool) { restoreChat = value; prefs.restoreChat = value; onSettingsChanged() }
+    func setKeepHiddenAfter(_ value: Bool) { keepHiddenAfter = value; prefs.keepHiddenAfter = value; onSettingsChanged() }
+    func setInterceptWeComCloseToHide(_ value: Bool) { interceptWeComCloseToHide = value; prefs.interceptWeComCloseToHide = value; onSettingsChanged() }
 
     func saveHosts() {
         prefs.allowedHostsText = allowedHostsInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -290,10 +453,6 @@ private final class SettingsViewModel: ObservableObject {
         trustedConfirmHostsInput = prefs.trustedConfirmHostsText
         updateHostsSummary(prefix: "已保存")
         onSettingsChanged()
-    }
-
-    private func updateDefaultHostsSummary() {
-        updateHostsSummary(prefix: "当前生效")
     }
 
     private func updateHostsSummary(prefix: String) {
@@ -331,14 +490,16 @@ private struct SettingsRootView: View {
             Group {
                 switch vm.selectedTab {
                 case .general:
-                    GeneralSettingsTab(vm: vm)
-                case .security:
-                    SecuritySettingsTab(vm: vm)
+                    GeneralHotKeysTab(vm: vm)
+                case .capture:
+                    CaptureAndPinTab(vm: vm)
+                case .wecom:
+                    WeComSettingsTab(vm: vm)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 520, minHeight: 520)
+        .frame(minWidth: 540, minHeight: 540)
     }
 
     private var headerBar: some View {
@@ -362,7 +523,7 @@ private struct SettingsRootView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 190)
+            .frame(width: 280)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -370,59 +531,67 @@ private struct SettingsRootView: View {
     }
 }
 
-private struct GeneralSettingsTab: View {
+private struct GeneralHotKeysTab: View {
     @ObservedObject var vm: SettingsViewModel
-    @FocusState private var isCustomChatFocused: Bool
 
     var body: some View {
         Form {
-            Section {
-                HStack(spacing: 10) {
-                    IconBadge(symbol: "keyboard", color: .blue)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("框选快捷键")
-                        Text("按一下就能框屏幕：框到登录码秒速帮你登，框到别的弹出贴图/识字工具条，摸鱼办公两不误")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(vm.isRecordingShortcut ? "请按组合键… (Esc)" : vm.hotKeyDisplay) {
-                        vm.toggleRecordShortcut()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(vm.isRecordingShortcut ? .orange : .secondary.opacity(0.25))
-                    .foregroundStyle(vm.isRecordingShortcut ? .white : .primary)
+            ForEach(HotKeyCategory.allCases) { category in
+                Section {
+                    ForEach(HotKeyAction.actions(in: category)) { action in
+                        HStack(spacing: 8) {
+                            IconBadge(symbol: symbol(for: action), color: color(for: action))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(action.displayName)
+                                Text(subtitle(for: action))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(vm.recordingAction == action ? "请按键… (Esc)" : vm.display(for: action)) {
+                                vm.toggleRecordShortcut(for: action)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(vm.recordingAction == action ? .orange : .secondary.opacity(0.25))
+                            .foregroundStyle(vm.recordingAction == action ? .white : .primary)
 
-                    Button("恢复默认") {
-                        vm.resetShortcut()
+                            Button("清除") {
+                                vm.clearShortcut(for: action)
+                            }
+                            .disabled(!vm.isBound(action))
+
+                            if action.defaultSpec != nil {
+                                Button("默认") {
+                                    vm.resetShortcut(for: action)
+                                }
+                            }
+                        }
                     }
+                } header: {
+                    Text(category.displayName)
                 }
+            }
 
-                if !vm.shortcutStatusMessage.isEmpty {
-                    Text(vm.shortcutStatusMessage)
+            Section {
+                HStack {
+                    Text(vm.shortcutStatusMessage.isEmpty ? "支持任意组合键、单键、F1–F20 或双击 ⌘/⌥/⌃/⇧（留空即禁用）" : vm.shortcutStatusMessage)
                         .font(.caption)
                         .foregroundStyle(vm.shortcutStatusIsError ? Color.orange : Color.secondary)
-                }
-
-                Toggle(isOn: Binding(
-                    get: { vm.autoLoginOnQR },
-                    set: { vm.setAutoLoginOnQR($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("框到登录码直接自动登录")
-                        Text("开了就不墨迹，松手直接开登；关了会先弹工具条问你一句")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("全部恢复默认") {
+                        vm.resetAllShortcuts()
                     }
                 }
+            }
 
+            Section {
                 Toggle(isOn: Binding(
                     get: { vm.launchAtLogin },
                     set: { vm.setLaunchAtLogin($0) }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("开机自动启动")
-                        Text("电脑一开机就乖乖去菜单栏蹲点，省得你每次手动叫它")
+                        Text("开机即驻留菜单栏，截图、贴图、企微扫码一个软件全搞定")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -434,10 +603,210 @@ private struct GeneralSettingsTab: View {
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("快捷键与启动")
+                Text("启动")
             }
 
             Section {
+                PermissionRow(
+                    symbol: "hand.raised.fill",
+                    color: .blue,
+                    title: "辅助功能权限",
+                    subtitle: "必需：后台企微登录与可选子控件吸附",
+                    granted: vm.isAccessibilityTrusted,
+                    action: { vm.requestAccessibility() }
+                )
+
+                PermissionRow(
+                    symbol: "rectangle.dashed.badge.record",
+                    color: .purple,
+                    title: "屏幕录制权限",
+                    subtitle: "必需：截图、放大镜吸色、窗口吸附、贴图与 OCR",
+                    granted: vm.isScreenRecordingGranted,
+                    action: { vm.requestScreenRecording() }
+                )
+            } header: {
+                Text("系统权限")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func symbol(for action: HotKeyAction) -> String {
+        switch action {
+        case .capture: return "viewfinder"
+        case .captureOnly: return "crop"
+        case .delayedCapture: return "timer"
+        case .repeatLastCapture: return "arrow.counterclockwise.square"
+        case .pasteToPin: return "pin.fill"
+        case .toggleHidePins: return "eye.slash"
+        case .toggleClickThroughPins: return "hand.tap"
+        case .closeAllPins: return "xmark.rectangle.portrait"
+        case .openPreferences: return "gearshape"
+        }
+    }
+
+    private func color(for action: HotKeyAction) -> Color {
+        switch action {
+        case .capture: return .blue
+        case .captureOnly: return .purple
+        case .delayedCapture: return .indigo
+        case .repeatLastCapture: return .cyan
+        case .pasteToPin: return .orange
+        case .toggleHidePins: return .teal
+        case .toggleClickThroughPins: return .mint
+        case .closeAllPins: return .pink
+        case .openPreferences: return .gray
+        }
+    }
+
+    private func subtitle(for action: HotKeyAction) -> String {
+        switch action {
+        case .capture: return "框选截图/标注，识别到白名单登录码可直接后台登录"
+        case .captureOnly: return "纯截图/标注/贴图，完全跳过企微二维码登录识别"
+        case .delayedCapture: return "倒计时后冻结屏幕，适合截取下拉菜单和悬停提示"
+        case .repeatLastCapture: return "按上次普通截图选区直接再次进入工具栏"
+        case .pasteToPin: return "把剪贴板里的图片、图片文件、色值或文本钉在桌面"
+        case .toggleHidePins: return "一键隐藏或恢复桌面上的所有贴图窗口"
+        case .toggleClickThroughPins: return "一键开启或关闭全部贴图的鼠标穿透"
+        case .closeAllPins: return "立即关闭桌面上所有贴图窗口"
+        case .openPreferences: return "随时唤起偏好设置窗口"
+        }
+    }
+}
+
+private struct CaptureAndPinTab: View {
+    @ObservedObject var vm: SettingsViewModel
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { vm.enableAXElementSnap },
+                    set: { vm.setEnableAXElementSnap($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("启用窗口内子控件深层吸附（AX）")
+                        Text("关闭时仅吸附整窗（极速零卡顿）；开启后悬停可进一步识别按钮/输入框等区域")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Stepper(
+                    "延时截屏倒计时：\(vm.delayedCaptureSeconds) 秒",
+                    value: Binding(
+                        get: { vm.delayedCaptureSeconds },
+                        set: { vm.setDelayedCaptureSeconds($0) }
+                    ),
+                    in: 1...10
+                )
+
+                Picker("双击贴图窗口", selection: Binding(
+                    get: { vm.pinDoubleClickAction },
+                    set: { vm.setPinDoubleClickAction($0) }
+                )) {
+                    ForEach(PinDoubleClickAction.allCases, id: \.self) { action in
+                        Text(action.displayName).tag(action)
+                    }
+                }
+            } header: {
+                Text("交互习惯")
+            }
+
+            Section {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("快速保存目录（⌘⇧S）")
+                        Text(vm.quickSaveDirectoryPath)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("选择目录…") {
+                        vm.chooseQuickSaveDirectory()
+                    }
+                }
+
+                Picker("默认图片格式", selection: Binding(
+                    get: { vm.defaultSaveFormat },
+                    set: { vm.setDefaultSaveFormat($0) }
+                )) {
+                    ForEach(CaptureImageFormat.allCases, id: \.self) { format in
+                        Text(format.displayName).tag(format)
+                    }
+                }
+            } header: {
+                Text("保存设置")
+            }
+
+            Section {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("内存截图历史（最多 20 条）")
+                        Text("当前已记录 \(vm.historyCount) 条 · 仅驻留内存，退出即清，自动排除企微登录码")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("清空历史") {
+                        vm.clearHistory()
+                    }
+                    .disabled(vm.historyCount == 0)
+                }
+            } header: {
+                Text("隐私安全历史")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 5) {
+                    cheatRow("截图时悬停", "C 复制色值 · Shift 切换 HEX/RGB · , / . 回放历史")
+                    cheatRow("截图选区后", "方向键微调 1px（⇧ 10px）· 双击复制 · 右键先清选区")
+                    cheatRow("手动框到码", "按住 ⌥ 松手可临时跳过自动登录，单纯截二维码")
+                    cheatRow("标注工具中", "1–8 切工具 · ⌘Z/⌘⇧Z 撤销重做 · ⌘Return 确认文字 · Delete 删除选中")
+                    cheatRow("输出动作", "P / T / ⌘T 贴图 · O 识字 · ⌘S 保存 · ⌘⇧S 快存")
+                    cheatRow("贴图窗口上", "滚轮缩放 · ⌘+滚轮透明度 · 1/2 旋转 · 3/4 翻转 · 0 重置 · ⇧+双击缩略图")
+                }
+                .font(.caption)
+            } header: {
+                Text("快捷键速查")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func cheatRow(_ key: String, _ desc: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(key)
+                .fontWeight(.semibold)
+                .frame(width: 78, alignment: .leading)
+                .foregroundStyle(.primary)
+            Text(desc)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct WeComSettingsTab: View {
+    @ObservedObject var vm: SettingsViewModel
+    @FocusState private var isCustomChatFocused: Bool
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { vm.autoLoginOnQR },
+                    set: { vm.setAutoLoginOnQR($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("手动框到登录码直接自动登录")
+                        Text("单击吸附窗口或拖选时按住 ⌥ 会停留在工具栏，方便继续标注或截图")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 HStack(spacing: 10) {
                     IconBadge(symbol: "bubble.left.and.bubble.right.fill", color: .teal)
                     Picker("当前会话", selection: Binding(
@@ -475,102 +844,20 @@ private struct GeneralSettingsTab: View {
                         .foregroundStyle(vm.chatStatusIsError ? Color.orange : Color.green)
                 }
             } header: {
-                Text("找谁当传话筒（中转会话）")
-            } footer: {
-                Text("工作方式：助手会把登录链接悄悄发到这个会话里再点开。选会话必须满足两个条件：① 只有你自己看得见（千万别填老板或公司大群，社死概不负责）；② 发进去的链接必须能用「企业微信内置浏览器」打开并认证（如果文件传输助手打不开或跳去外部浏览器，请换公司里仅本人可见的企业小助手会话）。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("中转会话与扫码行为")
             }
 
             Section {
-                Toggle(isOn: Binding(
-                    get: { vm.autoConfirm },
-                    set: { vm.setAutoConfirm($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("自动点「确认登录」")
-                        if vm.autoConfirm {
-                            Text("打开企微确认页自动帮你点头，手机继续安心躺平")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("已关闭：帮你把确认页端到面前，最后一下你自己点")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                }
-
-                Toggle(isOn: Binding(
-                    get: { vm.closeConfirmWindow },
-                    set: { vm.setCloseConfirmWindow($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("登录完自动关掉确认窗口")
-                        Text("用完就顺手关门，别让企微攒出一堆网页小窗")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Toggle(isOn: Binding(
-                    get: { vm.restoreChat },
-                    set: { vm.setRestoreChat($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("登录完切回刚才聊天的窗口")
-                        Text("仍停留在中转会话时，尝试切回原会话")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Toggle(isOn: Binding(
-                    get: { vm.keepHiddenAfter },
-                    set: { vm.setKeepHiddenAfter($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("登录完把企微藏在后台")
-                        Text("登录后尝试隐藏企微所有窗口，即使企微正在前台使用。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Toggle(isOn: Binding(
-                    get: { vm.interceptWeComCloseToHide },
-                    set: { vm.setInterceptWeComCloseToHide($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("点企微红叉/黄灯时尝试隐藏")
-                        Text("点主窗口红黄灯会尝试隐藏整个企微。按住 ⌥ 点击可照常关闭或最小化。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                Toggle("自动点「确认登录」", isOn: Binding(get: { vm.autoConfirm }, set: { vm.setAutoConfirm($0) }))
+                Toggle("登录完自动关掉确认窗口", isOn: Binding(get: { vm.closeConfirmWindow }, set: { vm.setCloseConfirmWindow($0) }))
+                Toggle("登录完切回刚才聊天的窗口", isOn: Binding(get: { vm.restoreChat }, set: { vm.setRestoreChat($0) }))
+                Toggle("登录完把企微藏在后台", isOn: Binding(get: { vm.keepHiddenAfter }, set: { vm.setKeepHiddenAfter($0) }))
+                Toggle("点企微红叉/黄灯时尝试隐藏（按住 ⌥ 照常关闭）", isOn: Binding(get: { vm.interceptWeComCloseToHide }, set: { vm.setInterceptWeComCloseToHide($0) }))
             } header: {
                 Text("后台隐身术（登录体验）")
             }
-        }
-        .formStyle(.grouped)
-        .onChange(of: vm.focusCustomChatTrigger) { _, newValue in
-            if newValue != nil {
-                isCustomChatFocused = true
-            }
-        }
-    }
-}
 
-private struct SecuritySettingsTab: View {
-    @ObservedObject var vm: SettingsViewModel
-
-    var body: some View {
-        Form {
             Section {
-                Text("框选合法登录码后点「加入扫码白名单并登录」即可记住，新扫码域名不自动授予确认权限。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
                 VStack(alignment: .leading, spacing: 6) {
                     Text("二维码网址白名单")
                         .font(.subheadline.weight(.medium))
@@ -582,7 +869,7 @@ private struct SecuritySettingsTab: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("确认页信任域名")
                         .font(.subheadline.weight(.medium))
-                    TextField("", text: $vm.trustedConfirmHostsInput, prompt: Text("留空仅信任 open.work.weixin.qq.com，自建确认页请显式填写"))
+                    TextField("", text: $vm.trustedConfirmHostsInput, prompt: Text("留空仅信任 open.work.weixin.qq.com"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                 }
@@ -593,53 +880,25 @@ private struct SecuritySettingsTab: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                     Spacer()
-                    Button("记住了，保存") {
+                    Button("保存白名单") {
                         vm.saveHosts()
                     }
                     .buttonStyle(.borderedProminent)
                 }
             } header: {
-                Text("放行哪些登录网址（白名单）")
+                Text("域名白名单")
             } footer: {
-                Text("仅放行已知登录路径与唯一非空参数的 HTTPS 域名，新扫码域名不自动授予确认权限。多个域名用逗号隔开。")
+                Text("所有截图历史与保存均自动排除企微登录码；本地处理，绝不上传。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            Section {
-                PermissionRow(
-                    symbol: "hand.raised.fill",
-                    color: .blue,
-                    title: "辅助功能权限",
-                    subtitle: "必需：不给它这把钥匙，它就进不了后台帮你点企微确认",
-                    granted: vm.isAccessibilityTrusted,
-                    action: { vm.requestAccessibility() }
-                )
-
-                PermissionRow(
-                    symbol: "rectangle.dashed.badge.record",
-                    color: .purple,
-                    title: "屏幕录制权限",
-                    subtitle: "推荐：用来支持统一框选、桌面贴图和截图识字",
-                    granted: vm.isScreenRecordingGranted,
-                    action: { vm.requestScreenRecording() }
-                )
-            } header: {
-                Text("给助手发通行证（系统权限）")
-            }
-
-            Section {
-                HStack(spacing: 10) {
-                    IconBadge(symbol: "lock.shield.fill", color: .green)
-                    Text("全过程都在你这台 Mac 本地完成，绝不往外发数据，不存截图、不记登录密码；后台扫码登录不碰剪贴板（仅在你主动点击复制或识字时写入）。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("隐私底线")
-            }
         }
         .formStyle(.grouped)
+        .onChange(of: vm.focusCustomChatTrigger) { _, newValue in
+            if newValue != nil {
+                isCustomChatFocused = true
+            }
+        }
     }
 }
 
@@ -695,6 +954,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     init(
         prefs: AppPreferences,
         hotKeyManager: HotKeyManager,
+        historyCountProvider: @escaping () -> Int,
+        onClearHistory: @escaping () -> Void,
         onSettingsChanged: @escaping () -> Void,
         tryBeginWeComLocate: @escaping () -> Bool,
         endWeComLocate: @escaping () -> Void
@@ -702,6 +963,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let vm = SettingsViewModel(
             prefs: prefs,
             hotKeyManager: hotKeyManager,
+            historyCountProvider: historyCountProvider,
+            onClearHistory: onClearHistory,
             onSettingsChanged: onSettingsChanged,
             tryBeginWeComLocate: tryBeginWeComLocate,
             endWeComLocate: endWeComLocate
@@ -712,9 +975,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let window = NSWindow(contentViewController: hosting)
         window.title = "偏好设置"
         window.styleMask = [.titled, .closable, .resizable]
-        window.setContentSize(NSSize(width: 540, height: 600))
-        window.minSize = NSSize(width: 520, height: 520)
-        window.maxSize = NSSize(width: 660, height: 740)
+        window.setContentSize(NSSize(width: 560, height: 620))
+        window.minSize = NSSize(width: 540, height: 540)
+        window.maxSize = NSSize(width: 700, height: 780)
         window.isReleasedWhenClosed = false
         window.center()
 
@@ -729,7 +992,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func showAndFocus(focusCustomChat: Bool = false) {
         viewModel.refreshFromPreferences()
         if focusCustomChat {
-            viewModel.selectedTab = .general
+            viewModel.selectedTab = .wecom
             viewModel.focusCustomChatTrigger = UUID()
         }
         NSApp.activate(ignoringOtherApps: true)
