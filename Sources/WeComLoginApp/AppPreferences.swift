@@ -249,7 +249,7 @@ public final class AppPreferences {
     }
 
     public var keepHiddenAfter: Bool {
-        get { boolOrDefault(Key.keepHiddenAfter, defaultValue: true) }
+        get { boolOrDefault(Key.keepHiddenAfter, defaultValue: false) }
         set { UserDefaults.standard.set(newValue, forKey: Key.keepHiddenAfter) }
     }
 

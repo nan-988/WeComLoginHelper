@@ -857,7 +857,17 @@ private struct WeComSettingsTab: View {
                 Toggle("自动点「确认登录」", isOn: Binding(get: { vm.autoConfirm }, set: { vm.setAutoConfirm($0) }))
                 Toggle("登录完自动关掉确认窗口", isOn: Binding(get: { vm.closeConfirmWindow }, set: { vm.setCloseConfirmWindow($0) }))
                 Toggle("登录完切回刚才聊天的窗口", isOn: Binding(get: { vm.restoreChat }, set: { vm.setRestoreChat($0) }))
-                Toggle("登录完把企微藏在后台", isOn: Binding(get: { vm.keepHiddenAfter }, set: { vm.setKeepHiddenAfter($0) }))
+                Toggle(isOn: Binding(
+                    get: { vm.keepHiddenAfter },
+                    set: { vm.setKeepHiddenAfter($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("登录完强制把企微藏到后台")
+                        Text("关闭（推荐）：按扫码前原样恢复显示或隐藏；开启：即使扫码前企微在屏幕上，结束后也会隐藏")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Toggle("点企微红叉/黄灯时尝试隐藏（按住 ⌥ 照常关闭）", isOn: Binding(get: { vm.interceptWeComCloseToHide }, set: { vm.setInterceptWeComCloseToHide($0) }))
             } header: {
                 Text("后台隐身术（登录体验）")
