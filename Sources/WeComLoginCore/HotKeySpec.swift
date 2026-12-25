@@ -300,6 +300,8 @@ public enum HotKeyAction: String, CaseIterable, Codable, Identifiable, Sendable 
     // 截屏与扫码
     case capture
     case captureOnly
+    case captureAndCopy
+    case captureAndPin
     case delayedCapture
     case repeatLastCapture
     // 贴图管理
@@ -314,7 +316,7 @@ public enum HotKeyAction: String, CaseIterable, Codable, Identifiable, Sendable 
 
     public var category: HotKeyCategory {
         switch self {
-        case .capture, .captureOnly, .delayedCapture, .repeatLastCapture:
+        case .capture, .captureOnly, .captureAndCopy, .captureAndPin, .delayedCapture, .repeatLastCapture:
             return .capture
         case .pasteToPin, .toggleHidePins, .toggleClickThroughPins, .closeAllPins:
             return .pin
@@ -331,6 +333,8 @@ public enum HotKeyAction: String, CaseIterable, Codable, Identifiable, Sendable 
         switch self {
         case .capture: return "框选截图 / 扫码登录"
         case .captureOnly: return "仅框选截图（不识别登录）"
+        case .captureAndCopy: return "截屏并自动复制"
+        case .captureAndPin: return "截屏并自动贴图"
         case .delayedCapture: return "延时截屏"
         case .repeatLastCapture: return "重复上次选区截屏"
         case .pasteToPin: return "剪贴板贴图"
@@ -347,7 +351,7 @@ public enum HotKeyAction: String, CaseIterable, Codable, Identifiable, Sendable 
         case .captureOnly: return .defaultCaptureOnlyShortcut
         case .pasteToPin: return .defaultPastePinShortcut
         case .toggleHidePins: return .defaultToggleHidePinsShortcut
-        case .delayedCapture, .repeatLastCapture, .toggleClickThroughPins, .closeAllPins, .openPreferences:
+        case .captureAndCopy, .captureAndPin, .delayedCapture, .repeatLastCapture, .toggleClickThroughPins, .closeAllPins, .openPreferences:
             return nil
         }
     }

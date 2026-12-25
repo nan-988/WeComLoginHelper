@@ -3674,13 +3674,15 @@ runTest("hotKeySpecFunctionKeysAndConflicts") {
         .pasteToPin: .defaultPastePinShortcut,
         .toggleHidePins: .defaultToggleHidePinsShortcut
     ]
-    try expect(HotKeyAction.allCases.count == 9, "expected 9 Snipaste-aligned hotkey actions")
-    try expect(HotKeyAction.actions(in: .capture).count == 4, "expected 4 capture actions")
+    try expect(HotKeyAction.allCases.count == 11, "expected 11 Snipaste-aligned hotkey actions")
+    try expect(HotKeyAction.actions(in: .capture).count == 6, "expected 6 capture actions")
     try expect(HotKeyAction.actions(in: .pin).count == 4, "expected 4 pin actions")
     try expect(HotKeyAction.actions(in: .system).count == 1, "expected 1 system action")
+    try expect(HotKeyAction.captureAndCopy.defaultSpec == nil, "captureAndCopy should default to unbound")
+    try expect(HotKeyAction.captureAndPin.defaultSpec == nil, "captureAndPin should default to unbound")
     try expect(HotKeyAction.captureOnly.defaultSpec?.displayString == "⌥⇧A", "captureOnly default should be ⌥⇧A, got \(String(describing: HotKeyAction.captureOnly.defaultSpec?.displayString))")
     let boundDefaults = HotKeyAction.allCases.filter { $0.defaultSpec != nil }.count
-    try expect(boundDefaults == 4, "expected 4 default-bound actions and 5 unbound advanced actions")
+    try expect(boundDefaults == 4, "expected 4 default-bound actions and 7 unbound advanced actions")
     try expect(
         HotKeySpec.conflict(for: .defaultCaptureOnlyShortcut, action: .capture, in: bindings) == .captureOnly,
         "assigning captureOnly shortcut to capture must report conflict"

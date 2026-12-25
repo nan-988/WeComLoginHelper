@@ -635,6 +635,8 @@ private struct GeneralHotKeysTab: View {
         switch action {
         case .capture: return "viewfinder"
         case .captureOnly: return "crop"
+        case .captureAndCopy: return "doc.on.clipboard"
+        case .captureAndPin: return "pin.circle"
         case .delayedCapture: return "timer"
         case .repeatLastCapture: return "arrow.counterclockwise.square"
         case .pasteToPin: return "pin.fill"
@@ -649,6 +651,8 @@ private struct GeneralHotKeysTab: View {
         switch action {
         case .capture: return .blue
         case .captureOnly: return .purple
+        case .captureAndCopy: return .green
+        case .captureAndPin: return .yellow
         case .delayedCapture: return .indigo
         case .repeatLastCapture: return .cyan
         case .pasteToPin: return .orange
@@ -663,6 +667,8 @@ private struct GeneralHotKeysTab: View {
         switch action {
         case .capture: return "框选截图/标注，识别到白名单登录码可直接后台登录"
         case .captureOnly: return "纯截图/标注/贴图，完全跳过企微二维码登录识别"
+        case .captureAndCopy: return "拖选或单击吸附窗口后，松手即复制到剪贴板并退出"
+        case .captureAndPin: return "拖选或单击吸附窗口后，松手直接钉在桌面并退出"
         case .delayedCapture: return "倒计时后冻结屏幕，适合截取下拉菜单和悬停提示"
         case .repeatLastCapture: return "按上次普通截图选区直接再次进入工具栏"
         case .pasteToPin: return "把剪贴板里的图片、图片文件、色值或文本钉在桌面"

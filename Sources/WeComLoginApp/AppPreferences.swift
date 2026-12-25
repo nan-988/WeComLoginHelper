@@ -9,6 +9,8 @@ public final class AppPreferences {
         static let customChats = "WeComLoginHelper.customChats"
         static let hotKeyData = "WeComLoginHelper.hotKeySpec"
         static let captureOnlyHotKeyData = "WeComLoginHelper.captureOnlyHotKeySpec"
+        static let captureAndCopyHotKeyData = "WeComLoginHelper.captureAndCopyHotKeySpec"
+        static let captureAndPinHotKeyData = "WeComLoginHelper.captureAndPinHotKeySpec"
         static let delayedCaptureHotKeyData = "WeComLoginHelper.delayedCaptureHotKeySpec"
         static let repeatLastCaptureHotKeyData = "WeComLoginHelper.repeatLastCaptureHotKeySpec"
         static let pastePinHotKeyData = "WeComLoginHelper.pastePinHotKeySpec"
@@ -117,6 +119,8 @@ public final class AppPreferences {
         switch action {
         case .capture: return Key.hotKeyData
         case .captureOnly: return Key.captureOnlyHotKeyData
+        case .captureAndCopy: return Key.captureAndCopyHotKeyData
+        case .captureAndPin: return Key.captureAndPinHotKeyData
         case .delayedCapture: return Key.delayedCaptureHotKeyData
         case .repeatLastCapture: return Key.repeatLastCaptureHotKeyData
         case .pasteToPin: return Key.pastePinHotKeyData

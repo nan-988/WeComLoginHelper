@@ -36,7 +36,7 @@ final class SelectionOverlayController {
         historyStore: CaptureHistoryStore?,
         allowedHosts: Set<String>,
         autoLoginOnQR: Bool,
-        disableQRLogin: Bool = false,
+        mode: CaptureOverlayMode = .smart,
         initialSelection: (displayID: CGDirectDisplayID, rect: CGRect)? = nil,
         onComplete: @escaping (OverlayAction) -> Void
     ) {
@@ -56,7 +56,7 @@ final class SelectionOverlayController {
                 historyStore: historyStore,
                 allowedHosts: allowedHosts,
                 autoLoginOnQR: autoLoginOnQR,
-                disableQRLogin: disableQRLogin,
+                mode: mode,
                 initialSelectionRect: (initialSelection?.displayID == display.displayID) ? initialSelection?.rect : nil,
                 onSelectionStarted: { [weak self] activeView in
                     self?.clearOtherSelections(except: activeView)
@@ -463,7 +463,7 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
     private let historyStore: CaptureHistoryStore?
     private let allowedHosts: Set<String>
     private let autoLoginOnQR: Bool
-    private let disableQRLogin: Bool
+    private let mode: CaptureOverlayMode
     private let initialSelectionRect: CGRect?
     private let onSelectionStarted: (SelectionOverlayView) -> Void
     private let onAction: (OverlayAction) -> Void
@@ -518,7 +518,7 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         historyStore: CaptureHistoryStore?,
         allowedHosts: Set<String>,
         autoLoginOnQR: Bool,
-        disableQRLogin: Bool = false,
+        mode: CaptureOverlayMode = .smart,
         initialSelectionRect: CGRect? = nil,
         onSelectionStarted: @escaping (SelectionOverlayView) -> Void,
         onAction: @escaping (OverlayAction) -> Void
@@ -532,7 +532,7 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         self.historyStore = historyStore
         self.allowedHosts = allowedHosts
         self.autoLoginOnQR = autoLoginOnQR
-        self.disableQRLogin = disableQRLogin
+        self.mode = mode
         self.initialSelectionRect = initialSelectionRect
         self.onSelectionStarted = onSelectionStarted
         self.onAction = onAction
@@ -1071,16 +1071,28 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         let allowed = allowedHosts
         let autoEnabled = autoLoginOnQR
 
-        // Pure-screenshot mode or history replay skips QR login classification completely.
-        if disableQRLogin {
-            currentRoute = .normalImage
-            showToolbar(for: .normalImage)
-            return
-        }
+        // History replay always opens toolbar so user can inspect or re-export.
         if case .historyReplay = triggerSource {
             currentRoute = .normalImage
             showToolbar(for: .normalImage)
             return
+        }
+
+        switch mode {
+        case .autoCopy:
+            currentRoute = .normalImage
+            performOutputAction(.copy)
+            return
+        case .autoPin:
+            currentRoute = .normalImage
+            performOutputAction(.pin)
+            return
+        case .captureOnly:
+            currentRoute = .normalImage
+            showToolbar(for: .normalImage)
+            return
+        case .smart:
+            break
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

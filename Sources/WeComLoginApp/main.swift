@@ -43,9 +43,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             switch action {
             case .capture:
-                self.triggerSmartCapture(disableQRLogin: false)
+                self.triggerSmartCapture(mode: .smart)
             case .captureOnly:
-                self.triggerSmartCapture(disableQRLogin: true)
+                self.triggerSmartCapture(mode: .captureOnly)
+            case .captureAndCopy:
+                self.triggerSmartCapture(mode: .autoCopy)
+            case .captureAndPin:
+                self.triggerSmartCapture(mode: .autoPin)
             case .delayedCapture:
                 self.triggerDelayedCapture()
             case .repeatLastCapture:
@@ -134,6 +138,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         captureOnlyItem.target = self
         captureOnlyItem.isEnabled = !isBusy && overlayController == nil
         menu.addItem(captureOnlyItem)
+
+        let autoCopyItem = NSMenuItem(
+            title: "截屏并自动复制\(shortcutSuffix(for: .captureAndCopy))",
+            action: #selector(onSelectCaptureAndCopy),
+            keyEquivalent: ""
+        )
+        autoCopyItem.target = self
+        autoCopyItem.isEnabled = !isBusy && overlayController == nil
+        menu.addItem(autoCopyItem)
+
+        let autoPinItem = NSMenuItem(
+            title: "截屏并自动贴图\(shortcutSuffix(for: .captureAndPin))",
+            action: #selector(onSelectCaptureAndPin),
+            keyEquivalent: ""
+        )
+        autoPinItem.target = self
+        autoPinItem.isEnabled = !isBusy && overlayController == nil
+        menu.addItem(autoPinItem)
 
         let delayedTitle = delayedCountdownRemaining > 0
             ? "取消延时截屏（剩余 \(delayedCountdownRemaining) 秒）\(shortcutSuffix(for: .delayedCapture))"
@@ -314,8 +336,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return controller
     }
 
-    @objc private func onSelectSmartCapture() { triggerSmartCapture(disableQRLogin: false) }
-    @objc private func onSelectCaptureOnly() { triggerSmartCapture(disableQRLogin: true) }
+    @objc private func onSelectSmartCapture() { triggerSmartCapture(mode: .smart) }
+    @objc private func onSelectCaptureOnly() { triggerSmartCapture(mode: .captureOnly) }
+    @objc private func onSelectCaptureAndCopy() { triggerSmartCapture(mode: .autoCopy) }
+    @objc private func onSelectCaptureAndPin() { triggerSmartCapture(mode: .autoPin) }
     @objc private func onSelectDelayedCapture() { triggerDelayedCapture() }
     @objc private func onSelectRepeatLastCapture() { triggerRepeatLastCapture() }
     @objc private func onSelectPasteToPin() { triggerPasteToPin() }
@@ -438,7 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func scheduleDelayedTick() {
         delayedCaptureWorkItem?.cancel()
         guard delayedCountdownRemaining > 0 else {
-            triggerSmartCapture(disableQRLogin: true)
+            triggerSmartCapture(mode: .captureOnly)
             return
         }
         statusText = "延时截屏：\(delayedCountdownRemaining)s…"
@@ -465,7 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Notifier.shared.notify(title: "无法重复上次截屏", body: "请先完成一次普通框选截图。")
             return
         }
-        triggerSmartCapture(disableQRLogin: true, initialSelection: last)
+        triggerSmartCapture(mode: .captureOnly, initialSelection: last)
     }
 
     private func pinImage(_ image: CGImage, screenRect: CGRect, sourceText: String?) {
@@ -501,7 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Unified Smart Capture
 
     private func triggerSmartCapture(
-        disableQRLogin: Bool = false,
+        mode: CaptureOverlayMode = .smart,
         initialSelection: (displayID: CGDirectDisplayID, rect: CGRect)? = nil
     ) {
         cancelDelayedCapture()
@@ -539,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     historyStore: self.captureHistory,
                     allowedHosts: self.prefs.allowedHostsSet,
                     autoLoginOnQR: self.prefs.autoLoginOnQR,
-                    disableQRLogin: disableQRLogin,
+                    mode: mode,
                     initialSelection: initialSelection,
                     onComplete: { [weak self] action in
                         guard let self else { return }

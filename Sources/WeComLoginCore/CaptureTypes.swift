@@ -1,6 +1,13 @@
 import CoreGraphics
 import Foundation
 
+public enum CaptureOverlayMode: Equatable, Sendable {
+    case smart
+    case captureOnly
+    case autoCopy
+    case autoPin
+}
+
 public enum CaptureImageFormat: String, CaseIterable, Codable {
     case png
     case jpeg

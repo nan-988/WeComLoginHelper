@@ -34,7 +34,9 @@ public final class HotKeyManager {
         .repeatLastCapture: 6,
         .toggleClickThroughPins: 7,
         .closeAllPins: 8,
-        .openPreferences: 9
+        .openPreferences: 9,
+        .captureAndCopy: 10,
+        .captureAndPin: 11
     ]
 
     public init(onTrigger: @escaping (HotKeyAction) -> Void) {
