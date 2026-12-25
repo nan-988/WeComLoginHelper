@@ -125,6 +125,8 @@ final class PinWindowManager {
 }
 
 final class PinnedImagePanel: NSPanel {
+    static let shadowInset: CGFloat = 14
+
     private let cgImage: CGImage
     private let originalSize: NSSize
     private let sourceText: String?
@@ -165,7 +167,9 @@ final class PinnedImagePanel: NSPanel {
         onCloseAll: @escaping () -> Void
     ) {
         self.cgImage = image
-        self.originalSize = NSSize(width: max(48, screenRect.width), height: max(48, screenRect.height))
+        let cardW = max(48, screenRect.width)
+        let cardH = max(48, screenRect.height)
+        self.originalSize = NSSize(width: cardW, height: cardH)
         self.sourceText = sourceText
         self.doubleClickActionProvider = doubleClickActionProvider
         self.onCopy = onCopy
@@ -178,11 +182,12 @@ final class PinnedImagePanel: NSPanel {
         self.onClosePanel = onClosePanel
         self.onCloseAll = onCloseAll
 
+        let inset = Self.shadowInset
         let initialRect = NSRect(
-            x: screenRect.origin.x,
-            y: screenRect.origin.y,
-            width: max(48, screenRect.width),
-            height: max(48, screenRect.height)
+            x: screenRect.origin.x - inset,
+            y: screenRect.origin.y - inset,
+            width: cardW + inset * 2,
+            height: cardH + inset * 2
         )
 
         super.init(
@@ -196,13 +201,14 @@ final class PinnedImagePanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
+        hasShadow = false
         isMovableByWindowBackground = true
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
 
         let view = PinnedImageContentView(
             frame: NSRect(origin: .zero, size: initialRect.size),
+            shadowInset: inset,
             image: image,
             sourceText: sourceText,
             onDoubleClick: { [weak self] in
@@ -273,10 +279,21 @@ final class PinnedImagePanel: NSPanel {
 
     override var canBecomeKey: Bool { !isClickThrough }
 
+    override func becomeKey() {
+        super.becomeKey()
+        contentViewRef.setFocused(true)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        contentViewRef.setFocused(false)
+    }
+
     func setClickThrough(_ enabled: Bool) {
         guard isClickThrough != enabled else { return }
         isClickThrough = enabled
         ignoresMouseEvents = enabled
+        contentViewRef.setClickThrough(enabled)
         contentViewRef.showBadge(enabled ? "已开启鼠标穿透（可在菜单栏恢复）" : "已恢复鼠标交互")
         onClickThroughChanged()
     }
@@ -365,19 +382,22 @@ final class PinnedImagePanel: NSPanel {
 
     private func toggleThumbnail() {
         isThumbnail.toggle()
+        let inset = Self.shadowInset
         if isThumbnail {
             savedNormalFrame = frame
-            let thumbSize: CGFloat = 96
+            let thumbCardSize: CGFloat = 96
+            let totalSize = thumbCardSize + inset * 2
             let newFrame = NSRect(
-                x: round(frame.midX - thumbSize / 2),
-                y: round(frame.midY - thumbSize / 2),
-                width: thumbSize,
-                height: thumbSize
+                x: round(frame.midX - totalSize / 2),
+                y: round(frame.midY - totalSize / 2),
+                width: totalSize,
+                height: totalSize
             )
             contentViewRef.setTransform(rotationSteps: rotationSteps, flipH: flipHorizontal, flipV: flipVertical, isThumbnail: true)
             setFrame(newFrame, display: true, animate: true)
         } else {
-            let restore = savedNormalFrame.width >= 48 ? savedNormalFrame : frame
+            let minTotal = 48 + inset * 2
+            let restore = savedNormalFrame.width >= minTotal ? savedNormalFrame : frame
             let newFrame = NSRect(
                 x: round(frame.midX - restore.width / 2),
                 y: round(frame.midY - restore.height / 2),
@@ -408,11 +428,14 @@ final class PinnedImagePanel: NSPanel {
     }
 
     private func applyCurrentFrameKeepingCenter() {
+        let inset = Self.shadowInset
         let swapped = (rotationSteps % 2 != 0)
         let baseW = swapped ? originalSize.height : originalSize.width
         let baseH = swapped ? originalSize.width : originalSize.height
-        let newW = max(48, round(baseW * currentScale))
-        let newH = max(48, round(baseH * currentScale))
+        let cardW = max(48, round(baseW * currentScale))
+        let cardH = max(48, round(baseH * currentScale))
+        let newW = cardW + inset * 2
+        let newH = cardH + inset * 2
         let oldFrame = frame
         let newFrame = NSRect(
             x: round(oldFrame.midX - newW / 2.0),
@@ -425,12 +448,147 @@ final class PinnedImagePanel: NSPanel {
 }
 
 private final class PinnedImageContentView: NSView {
+    private let shadowInset: CGFloat
+    private let shadowContainer: NSView
+    private let cardView: PinnedCardImageView
+
+    init(
+        frame: NSRect,
+        shadowInset: CGFloat,
+        image: CGImage,
+        sourceText: String?,
+        onDoubleClick: @escaping () -> Void,
+        onCopy: @escaping () -> Void,
+        onCopyText: (() -> Void)?,
+        onOCR: @escaping () -> Void,
+        onSave: @escaping () -> Void,
+        onQuickSave: @escaping () -> Void,
+        onRotate: @escaping (Int) -> Void,
+        onFlipH: @escaping () -> Void,
+        onFlipV: @escaping () -> Void,
+        onToggleThumbnail: @escaping () -> Void,
+        onToggleClickThrough: @escaping () -> Void,
+        onResetAll: @escaping () -> Void,
+        onSetAlpha: @escaping (CGFloat) -> Void,
+        onToggleHideAll: @escaping () -> Void,
+        onClose: @escaping () -> Void,
+        onCloseAll: @escaping () -> Void
+    ) {
+        self.shadowInset = shadowInset
+        let innerFrame = NSRect(origin: .zero, size: frame.size).insetBy(dx: shadowInset, dy: shadowInset)
+        self.shadowContainer = NSView(frame: innerFrame)
+        self.cardView = PinnedCardImageView(
+            frame: NSRect(origin: .zero, size: innerFrame.size),
+            image: image,
+            sourceText: sourceText,
+            onDoubleClick: onDoubleClick,
+            onCopy: onCopy,
+            onCopyText: onCopyText,
+            onOCR: onOCR,
+            onSave: onSave,
+            onQuickSave: onQuickSave,
+            onRotate: onRotate,
+            onFlipH: onFlipH,
+            onFlipV: onFlipV,
+            onToggleThumbnail: onToggleThumbnail,
+            onToggleClickThrough: onToggleClickThrough,
+            onResetAll: onResetAll,
+            onSetAlpha: onSetAlpha,
+            onToggleHideAll: onToggleHideAll,
+            onClose: onClose,
+            onCloseAll: onCloseAll
+        )
+        super.init(frame: frame)
+
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        shadowContainer.wantsLayer = true
+        shadowContainer.layer?.masksToBounds = false
+        shadowContainer.layer?.shadowColor = NSColor.black.cgColor
+        shadowContainer.layer?.shadowOffset = CGSize(width: 0, height: -4)
+        shadowContainer.autoresizingMask = [.width, .height]
+
+        cardView.autoresizingMask = [.width, .height]
+        cardView.onVisualStateChanged = { [weak self] isHighlighted, cornerRadius in
+            self?.applyShadow(isHighlighted: isHighlighted, cornerRadius: cornerRadius)
+        }
+
+        shadowContainer.addSubview(cardView)
+        addSubview(shadowContainer)
+        applyShadow(isHighlighted: false, cornerRadius: 6)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        let innerFrame = bounds.insetBy(dx: shadowInset, dy: shadowInset)
+        shadowContainer.frame = innerFrame
+        cardView.frame = shadowContainer.bounds
+        shadowContainer.layer?.shadowPath = CGPath(
+            roundedRect: shadowContainer.bounds,
+            cornerWidth: cardView.currentCornerRadius,
+            cornerHeight: cardView.currentCornerRadius,
+            transform: nil
+        )
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard shadowContainer.frame.contains(local) else {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+
+    func setTransform(rotationSteps: Int, flipH: Bool, flipV: Bool, isThumbnail: Bool) {
+        cardView.setTransform(rotationSteps: rotationSteps, flipH: flipH, flipV: flipV, isThumbnail: isThumbnail)
+        applyShadow(isHighlighted: cardView.isHighlighted, cornerRadius: cardView.currentCornerRadius)
+    }
+
+    func setFocused(_ focused: Bool) {
+        cardView.setFocused(focused)
+    }
+
+    func setClickThrough(_ enabled: Bool) {
+        cardView.setClickThrough(enabled)
+    }
+
+    func showBadge(_ text: String) {
+        cardView.showBadge(text)
+    }
+
+    private func applyShadow(isHighlighted: Bool, cornerRadius: CGFloat) {
+        guard let layer = shadowContainer.layer else { return }
+        layer.shadowOpacity = isHighlighted ? 0.46 : 0.34
+        layer.shadowRadius = isHighlighted ? 13 : 11
+        layer.shadowPath = CGPath(
+            roundedRect: shadowContainer.bounds,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil
+        )
+    }
+}
+
+private final class PinnedCardImageView: NSView {
     private let cgImage: CGImage
     private let sourceText: String?
     private var rotationSteps: Int = 0
     private var flipH = false
     private var flipV = false
     private var isThumbnail = false
+    private var isHovered = false
+    private var isFocused = false
+    private var isClickThrough = false
+
+    var currentCornerRadius: CGFloat { isThumbnail ? 12 : 6 }
+    var isHighlighted: Bool { isHovered || isFocused }
+    var onVisualStateChanged: ((Bool, CGFloat) -> Void)?
 
     private let onDoubleClick: () -> Void
     private let onCopy: () -> Void
@@ -496,10 +654,8 @@ private final class PinnedImageContentView: NSView {
         super.init(frame: frame)
 
         wantsLayer = true
-        layer?.cornerRadius = 6
+        layer?.cornerRadius = currentCornerRadius
         layer?.masksToBounds = true
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.38).cgColor
 
         setupHoverBar()
         setupBadge()
@@ -516,9 +672,22 @@ private final class PinnedImageContentView: NSView {
         self.flipH = flipH
         self.flipV = flipV
         self.isThumbnail = isThumbnail
-        layer?.cornerRadius = isThumbnail ? 12 : 6
-        layer?.borderWidth = isThumbnail ? 2 : 1
+        layer?.cornerRadius = currentCornerRadius
         hoverBar.isHidden = isThumbnail
+        onVisualStateChanged?(isHighlighted, currentCornerRadius)
+        needsDisplay = true
+    }
+
+    func setFocused(_ focused: Bool) {
+        guard isFocused != focused else { return }
+        isFocused = focused
+        onVisualStateChanged?(isHighlighted, currentCornerRadius)
+        needsDisplay = true
+    }
+
+    func setClickThrough(_ enabled: Bool) {
+        guard isClickThrough != enabled else { return }
+        isClickThrough = enabled
         needsDisplay = true
     }
 
@@ -647,6 +816,9 @@ private final class PinnedImageContentView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        onVisualStateChanged?(isHighlighted, currentCornerRadius)
+        needsDisplay = true
         guard !isThumbnail else { return }
         hoverBar.isHidden = false
         NSAnimationContext.runAnimationGroup { ctx in
@@ -656,6 +828,9 @@ private final class PinnedImageContentView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        onVisualStateChanged?(isHighlighted, currentCornerRadius)
+        needsDisplay = true
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.12
             hoverBar.animator().alphaValue = 0
@@ -705,6 +880,35 @@ private final class PinnedImageContentView: NSView {
 
         ctx.draw(cgImage, in: drawBounds)
         ctx.restoreGState()
+
+        // Dual-contrast rounded border so floating pins read clearly on both white & dark pages.
+        let r = currentCornerRadius
+        if isClickThrough {
+            let outer = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.75, dy: 0.75), xRadius: r, yRadius: r)
+            NSColor.systemOrange.withAlphaComponent(0.75).setStroke()
+            outer.lineWidth = 1.5
+            outer.stroke()
+        } else if isHighlighted {
+            let outer = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.0, dy: 1.0), xRadius: r, yRadius: r)
+            NSColor.systemBlue.withAlphaComponent(0.90).setStroke()
+            outer.lineWidth = 2.0
+            outer.stroke()
+
+            let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 2.25, dy: 2.25), xRadius: max(0, r - 1.5), yRadius: max(0, r - 1.5))
+            NSColor.white.withAlphaComponent(0.35).setStroke()
+            inner.lineWidth = 0.5
+            inner.stroke()
+        } else {
+            let outer = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: r, yRadius: r)
+            NSColor.black.withAlphaComponent(0.26).setStroke()
+            outer.lineWidth = 1.0
+            outer.stroke()
+
+            let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.375, dy: 1.375), xRadius: max(0, r - 1.0), yRadius: max(0, r - 1.0))
+            NSColor.white.withAlphaComponent(0.36).setStroke()
+            inner.lineWidth = 0.75
+            inner.stroke()
+        }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
