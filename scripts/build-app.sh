@@ -14,34 +14,49 @@ has_codesign_identity() {
     local identities="$2"
     [[ -n "$needle" ]] && [[ "$identities" == *"\"$needle\""* || "$identities" == *" $needle "* ]]
 }
+ARCHS="${ARCHS:-arm64 x86_64}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_PATH="$DIST_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_PATH/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 
-echo "==> Building release binary (WeComLoginApp)..."
 cd "$ROOT_DIR"
-if build_output=$(swift build -c release --product WeComLoginApp 2>&1); then
-    print -r -- "$build_output"
-else
-    build_status=$?
-    print -ru2 -- "$build_output"
-    [[ "$build_output" == *"Could not initialize build system"*"Unknown error parsing property list"* ]] || exit "$build_status"
-    echo "==> Swift Build could not parse a property list. Retrying with SwiftPM's native build system."
-    swift build --build-system native -c release --product WeComLoginApp
-fi
+BUILT_BINS=()
+for arch in ${=ARCHS}; do
+    echo "==> Building release binary (WeComLoginApp) for $arch..."
+    if build_output=$(swift build -c release --arch "$arch" --product WeComLoginApp 2>&1); then
+        print -r -- "$build_output"
+    else
+        build_status=$?
+        print -ru2 -- "$build_output"
+        [[ "$build_output" == *"Could not initialize build system"*"Unknown error parsing property list"* ]] || exit "$build_status"
+        echo "==> Swift Build could not parse a property list. Retrying $arch with SwiftPM's native build system."
+        swift build --build-system native -c release --arch "$arch" --product WeComLoginApp
+    fi
 
-BIN_PATH="$ROOT_DIR/.build/release/WeComLoginApp"
-if [[ ! -x "$BIN_PATH" ]]; then
-    echo "Error: release binary not found at $BIN_PATH" >&2
-    exit 1
-fi
+    arch_bin="$ROOT_DIR/.build/${arch}-apple-macosx/release/WeComLoginApp"
+    if [[ ! -x "$arch_bin" ]]; then
+        bin_dir="$(swift build --build-system native -c release --arch "$arch" --show-bin-path 2>/dev/null | tail -n 1)"
+        arch_bin="$bin_dir/WeComLoginApp"
+    fi
+    if [[ ! -x "$arch_bin" ]]; then
+        echo "Error: release binary for $arch not found at $arch_bin" >&2
+        exit 1
+    fi
+    BUILT_BINS+=("$arch_bin")
+done
 
 echo "==> Assembling $APP_PATH..."
 rm -rf "$APP_PATH"
 mkdir -p "$MACOS_DIR"
-cp "$BIN_PATH" "$MACOS_DIR/WeComLoginApp"
+if (( ${#BUILT_BINS[@]} == 1 )); then
+    cp "${BUILT_BINS[1]}" "$MACOS_DIR/WeComLoginApp"
+else
+    echo "==> Creating Universal Binary with lipo (${ARCHS})..."
+    lipo -create "${BUILT_BINS[@]}" -output "$MACOS_DIR/WeComLoginApp"
+fi
 chmod +x "$MACOS_DIR/WeComLoginApp"
+lipo -info "$MACOS_DIR/WeComLoginApp"
 
 if [[ -f "$ROOT_DIR/Assets/AppIcon.icns" ]]; then
     mkdir -p "$CONTENTS_DIR/Resources"

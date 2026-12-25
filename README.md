@@ -38,7 +38,7 @@
 
 ## 环境要求
 
-- **操作系统**：macOS 14.0（Sonoma）及以上（推荐 Apple Silicon）
+- **操作系统**：macOS 14.0（Sonoma）及以上（Apple Silicon / Intel 通用）
 - **客户端**：已安装并登录 Mac 版「企业微信」（`com.tencent.WeWorkMac`）
 - **系统权限**：
   - **辅助功能**：用于后台控制企业微信会话与确认页。

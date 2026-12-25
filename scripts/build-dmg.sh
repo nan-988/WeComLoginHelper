@@ -36,7 +36,7 @@ cat > "$STAGING_DIR/使用说明.txt" <<'EOF'
 ========================
 
 运行环境：
-- macOS 14 及以上（Apple Silicon）
+- macOS 14 及以上（Apple Silicon / Intel 通用）
 - 本机已安装并登录 Mac 版「企业微信」
 
 说明与安全提示：
