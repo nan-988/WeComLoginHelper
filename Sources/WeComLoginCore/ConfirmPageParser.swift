@@ -45,6 +45,7 @@ public struct ConfirmPagePolicy: Equatable {
 
 public enum ConfirmPageParser {
     public static let defaultTrustedHosts: Set<String> = ["open.work.weixin.qq.com"]
+    public static let untrustedHostReasonPrefix = "Untrusted host: "
     public static let confirmButtonTitles: Set<String> = ["登录", "确认", "确认登录", "允许登录", "确认授权", "同意", "允许"]
     public static let errorKeywords = ["参数错误", "已过期", "已失效", "无效", "失败", "错误"]
 
@@ -83,6 +84,30 @@ public enum ConfirmPageParser {
             || lower.hasSuffix(".weixin.qq.com")
     }
 
+    public static func extractUntrustedHost(from reason: String) -> String? {
+        guard reason.hasPrefix(untrustedHostReasonPrefix) else { return nil }
+        let host = String(reason.dropFirst(untrustedHostReasonPrefix.count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard URLValidator.isValidExactHost(host) else { return nil }
+        return host
+    }
+
+    public static func mergingTrustedHost(
+        _ host: String,
+        into existingHosts: Set<String>
+    ) -> Set<String>? {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard URLValidator.isValidExactHost(normalized) else { return nil }
+
+        var updated = existingHosts.isEmpty ? defaultTrustedHosts : existingHosts
+        guard !URLValidator.hostMatches(normalized, allowedPatterns: updated) else {
+            return nil
+        }
+        updated.insert(normalized)
+        return updated
+    }
+
     public static func evaluate(
         _ snapshot: ConfirmPageSnapshot,
         policy: ConfirmPagePolicy = ConfirmPagePolicy()
@@ -114,7 +139,7 @@ public enum ConfirmPageParser {
         let isTrusted = isTrustedAuthHost(host, trustedHosts: policy.trustedHosts)
         let isOAuth = isWeComOAuthHost(host)
         if !isTrusted && !isOAuth {
-            return .unrecognized(reason: "Untrusted host: \(host)")
+            return .unrecognized(reason: "\(untrustedHostReasonPrefix)\(host)")
         }
 
         for text in snapshot.staticTexts {

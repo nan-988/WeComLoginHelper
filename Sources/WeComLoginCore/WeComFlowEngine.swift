@@ -122,6 +122,11 @@ public enum WeComDriverError: Error, LocalizedError, Equatable {
     case userTakeover(stage: String, reason: String, wroteLink: Bool, sent: Bool, confirmAttempted: Bool, confirmed: Bool)
     case axActionFailed(String)
 
+    public var untrustedConfirmHost: String? {
+        guard case .confirmPageRejected(let reason) = self else { return nil }
+        return ConfirmPageParser.extractUntrustedHost(from: reason)
+    }
+
     public var errorDescription: String? {
         switch self {
         case .invalidURL(let reason):

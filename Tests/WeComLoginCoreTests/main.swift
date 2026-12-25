@@ -2091,6 +2091,82 @@ runTest("flowEngineRejectedConfirmPageClosesTrackedWindow") {
     }
 }
 
+runTest("confirmPageUntrustedHostExtractionAndMerge") {
+    let snapshot = ConfirmPageSnapshot(
+        url: "https://auth.corp.example/scanQRCodeAuthorize",
+        webAreaDescription: "企业统一认证",
+        isLoaded: true,
+        staticTexts: ["登录确认"],
+        buttonTitles: ["确认登录"]
+    )
+    let defaultVerdict = ConfirmPageParser.evaluate(snapshot)
+    try expect(defaultVerdict == .unrecognized(reason: "Untrusted host: auth.corp.example"),
+               "expected untrusted host verdict, got \(defaultVerdict)")
+
+    try expect(ConfirmPageParser.extractUntrustedHost(from: "Untrusted host:  AUTH.CORP.EXAMPLE ") == "auth.corp.example",
+               "should normalize extracted host")
+    try expect(ConfirmPageParser.extractUntrustedHost(from: "Unexpected confirmation path") == nil,
+               "non-host reason must return nil")
+    try expect(ConfirmPageParser.extractUntrustedHost(from: "Untrusted host: ") == nil,
+               "empty host must return nil")
+    try expect(ConfirmPageParser.extractUntrustedHost(from: "Untrusted host: *.corp.example") == nil,
+               "wildcard host must return nil")
+    try expect(ConfirmPageParser.extractUntrustedHost(from: "Untrusted host: evil.com/path") == nil,
+               "malformed host must return nil")
+
+    try expect(WeComDriverError.confirmPageRejected("Untrusted host: auth.corp.example").untrustedConfirmHost == "auth.corp.example",
+               "error should expose untrusted host")
+    try expect(WeComDriverError.confirmPageRejected("Unexpected confirmation path").untrustedConfirmHost == nil,
+               "unrelated rejection must not expose host")
+    try expect(WeComDriverError.confirmResultUnknown.untrustedConfirmHost == nil,
+               "other errors must not expose host")
+
+    let mergedFromEmpty = ConfirmPageParser.mergingTrustedHost("auth.corp.example", into: [])
+    try expect(mergedFromEmpty == ["open.work.weixin.qq.com", "auth.corp.example"],
+               "merging into empty set must preserve default host")
+
+    let mergedCustom = ConfirmPageParser.mergingTrustedHost("sso.other.example", into: ["open.work.weixin.qq.com", "auth.corp.example"])
+    try expect(mergedCustom == ["open.work.weixin.qq.com", "auth.corp.example", "sso.other.example"],
+               "merging should append to existing custom set")
+
+    try expect(ConfirmPageParser.mergingTrustedHost("auth.corp.example", into: ["open.work.weixin.qq.com", "auth.corp.example"]) == nil,
+               "duplicate host should return nil")
+    try expect(ConfirmPageParser.mergingTrustedHost("auth.corp.example", into: ["*.corp.example"]) == nil,
+               "host already matched by wildcard should return nil")
+    try expect(ConfirmPageParser.mergingTrustedHost("*.corp.example", into: []) == nil,
+               "wildcard input should return nil")
+    try expect(ConfirmPageParser.mergingTrustedHost("bad/host", into: []) == nil,
+               "invalid input should return nil")
+
+    let mockUntrusted = MockWeComBackend()
+    mockUntrusted.confirmCandidates = [
+        ConfirmWindowCandidate(id: "w-untrusted", verdict: defaultVerdict, hasLoginButton: true)
+    ]
+    do {
+        _ = try WeComFlowEngine.execute(
+            url: validTestURL,
+            options: LoginOptions(),
+            backend: mockUntrusted,
+            confirmPollTimeout: 0.2,
+            unrecognizedGracePeriod: 0.01
+        )
+        throw AssertionFailure(description: "Expected confirmPageRejected for untrusted host")
+    } catch let err as WeComDriverError {
+        try expect(err.untrustedConfirmHost == "auth.corp.example",
+                   "flow engine error should expose untrusted host: \(err)")
+        try expect(mockUntrusted.confirmPressCount == 0 && mockUntrusted.closeCount == 1,
+                   "untrusted host must close window without clicking confirm")
+    }
+
+    if let trusted = mergedFromEmpty {
+        let retryVerdict = ConfirmPageParser.evaluate(snapshot, policy: ConfirmPagePolicy(trustedHosts: trusted))
+        try expect(retryVerdict == .valid(systemPrompt: "登录确认"),
+                   "merged policy should allow confirmation page, got \(retryVerdict)")
+    } else {
+        throw AssertionFailure(description: "mergedFromEmpty should not be nil")
+    }
+}
+
 runTest("flowEngineDryRunZeroSideEffects") {
     let mock = MockWeComBackend()
     var opts = LoginOptions()

@@ -1045,6 +1045,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func reloadPreferences() {
+        viewModel.refreshFromPreferences()
+    }
+
     func showAndFocus(focusCustomChat: Bool = false) {
         viewModel.refreshFromPreferences()
         if focusCustomChat {

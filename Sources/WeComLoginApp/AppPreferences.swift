@@ -326,6 +326,18 @@ public final class AppPreferences {
         }
     }
 
+    @discardableResult
+    public func addTrustedConfirmHost(_ host: String) -> Bool {
+        guard let updated = ConfirmPageParser.mergingTrustedHost(
+            host,
+            into: effectiveTrustedConfirmHosts
+        ) else {
+            return false
+        }
+        trustedConfirmHostsText = updated.sorted().joined(separator: ", ")
+        return true
+    }
+
     private func resolveConfirmHostsText(freezeIfUnset: Bool = false) -> String {
         if UserDefaults.standard.object(forKey: Key.trustedConfirmHostsText) != nil {
             return UserDefaults.standard.string(forKey: Key.trustedConfirmHostsText) ?? ""

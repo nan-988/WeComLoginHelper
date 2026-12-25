@@ -19,7 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var overlayController: SelectionOverlayController?
     private var isRunning = false
     private var isTestingChat = false
-    private var isBusy: Bool { isRunning || isTestingChat }
+    private var isShowingConfirmHostPrompt = false
+    private var isBusy: Bool { isRunning || isTestingChat || isShowingConfirmHostPrompt }
     private var statusText = "状态：已就绪，随时待命"
     private var resetIconWorkItem: DispatchWorkItem?
 
@@ -612,6 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         case .trustHostAndLogin(let url, let host):
             prefs.addAllowedHost(host)
+            settingsController?.reloadPreferences()
             if let menu = statusItem.menu {
                 rebuildMenu(menu)
             }
@@ -663,7 +665,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func startBackgroundWeComLogin(url: String, previousFrontApp: NSRunningApplication?) {
+    private func startBackgroundWeComLogin(
+        url: String,
+        previousFrontApp: NSRunningApplication?,
+        promptedConfirmHosts: Set<String> = []
+    ) {
         guard !isBusy else {
             statusText = "状态：当前正在处理企微操作，请稍后再试"
             flashIcon("exclamationmark.triangle")
@@ -687,8 +693,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusText = "状态：正在后台认证..."
         setStatusIcon("hourglass", tooltip: "正在后台完成企微认证...")
         let options = currentLoginOptions()
+        let previousFrontAppPID = previousFrontApp?.processIdentifier
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.runBackgroundWeComLogin(rawURL: url, options: options)
+            self?.runBackgroundWeComLogin(
+                rawURL: url,
+                options: options,
+                previousFrontAppPID: previousFrontAppPID,
+                promptedConfirmHosts: promptedConfirmHosts
+            )
         }
     }
 
@@ -708,6 +720,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let previousFrontAppPID = (frontApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier)
+            ? nil
+            : frontApp?.processIdentifier
+
         isRunning = true
         statusText = "状态：请框选登录二维码..."
         setStatusIcon("hourglass", tooltip: "正在识别二维码并后台认证...")
@@ -720,7 +737,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.async {
                     self.statusText = "状态：正在后台认证..."
                 }
-                self.runBackgroundWeComLogin(rawURL: rawURL, options: options)
+                self.runBackgroundWeComLogin(
+                    rawURL: rawURL,
+                    options: options,
+                    previousFrontAppPID: previousFrontAppPID,
+                    promptedConfirmHosts: []
+                )
             } catch QRScannerError.captureCancelled {
                 DispatchQueue.main.async {
                     self.isRunning = false
@@ -753,7 +775,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
-    private nonisolated func runBackgroundWeComLogin(rawURL: String, options: LoginOptions) {
+    private nonisolated func runBackgroundWeComLogin(
+        rawURL: String,
+        options: LoginOptions,
+        previousFrontAppPID: pid_t?,
+        promptedConfirmHosts: Set<String>
+    ) {
         do {
             let report = try WeComDriver.executeBackgroundLogin(
                 url: rawURL,
@@ -777,12 +804,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         } catch {
             let safeMsg = URLValidator.redactSensitive(error.localizedDescription)
+            let untrustedHost = (error as? WeComDriverError)?.untrustedConfirmHost
             DispatchQueue.main.async {
                 self.isRunning = false
+                if let host = untrustedHost,
+                   !promptedConfirmHosts.contains(host),
+                   !self.isShowingConfirmHostPrompt,
+                   !URLValidator.hostMatches(host, allowedPatterns: self.prefs.effectiveTrustedConfirmHosts) {
+                    self.promptTrustConfirmHostAndRetry(
+                        host: host,
+                        rawURL: rawURL,
+                        previousFrontAppPID: previousFrontAppPID,
+                        promptedConfirmHosts: promptedConfirmHosts
+                    )
+                    return
+                }
                 self.statusText = "失败：\(String(safeMsg.prefix(40)))"
                 self.flashIcon("exclamationmark.triangle")
                 Notifier.shared.notify(title: "未完成认证", body: safeMsg)
             }
+        }
+    }
+
+    private func promptTrustConfirmHostAndRetry(
+        host: String,
+        rawURL: String,
+        previousFrontAppPID: pid_t?,
+        promptedConfirmHosts: Set<String>
+    ) {
+        isShowingConfirmHostPrompt = true
+        statusText = "等待确认信任域名：\(host)"
+        setStatusIcon("exclamationmark.shield", tooltip: "确认页域名未在信任列表中：\(host)")
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "是否信任此确认页域名？"
+        alert.informativeText = """
+        企业微信的登录确认页落在了以下域名：
+
+        \(host)
+
+        出于安全考虑，软件默认仅自动点击已知信任域名的确认按钮。
+        如果确认这是您所在组织的企业单点登录 / 认证域名，点击「信任并重试」后会将其加入「确认页信任域名」（同时保留原有信任域名）并立即重试本次登录。
+        """
+
+        let trustButton = alert.addButton(withTitle: "信任并重试")
+        trustButton.keyEquivalent = "" // Require explicit click so stray Return keypresses while typing never auto-trust
+        let cancelButton = alert.addButton(withTitle: "取消")
+        cancelButton.keyEquivalent = "\u{1b}"
+
+        alert.layout()
+        alert.window.level = .floating
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        isShowingConfirmHostPrompt = false
+
+        let previousApp = previousFrontAppPID.flatMap { pid -> NSRunningApplication? in
+            pid == ProcessInfo.processInfo.processIdentifier ? nil : NSRunningApplication(processIdentifier: pid)
+        }
+        previousApp?.activate()
+
+        if response == .alertFirstButtonReturn {
+            prefs.addTrustedConfirmHost(host)
+            settingsController?.reloadPreferences()
+            if let menu = statusItem.menu {
+                rebuildMenu(menu)
+            }
+            startBackgroundWeComLogin(
+                url: rawURL,
+                previousFrontApp: previousApp,
+                promptedConfirmHosts: promptedConfirmHosts.union([host])
+            )
+        } else {
+            statusText = "已取消：未信任确认页域名 \(host)"
+            flashIcon("exclamationmark.triangle")
         }
     }
 
