@@ -39,6 +39,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.rebuildMenu(menu)
         }
 
+        UpdateManager.shared.onStateChanged = { [weak self] in
+            guard let self, let menu = self.statusItem.menu else { return }
+            self.rebuildMenu(menu)
+        }
+        UpdateManager.shared.startBackgroundChecks()
+
         hotKeyManager = HotKeyManager { [weak self] action in
             guard let self else { return }
             switch action {
@@ -277,6 +283,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         prefsItem.target = self
         menu.addItem(prefsItem)
 
+        let updateTitle: String
+        if let rel = UpdateManager.shared.availableRelease {
+            updateTitle = "发现新版本 \(rel.version.displayString)…"
+        } else {
+            updateTitle = "检查更新…"
+        }
+        let updateItem = NSMenuItem(title: updateTitle, action: #selector(onCheckForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let axTrusted = AXHelper.isAccessibilityTrusted()
         if axTrusted && screenCapGranted {
             let readyItem = NSMenuItem(title: "通行证：权限已全部就绪", action: nil, keyEquivalent: "")
@@ -377,6 +393,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func onOpenSettings() {
         ensureSettingsController().showAndFocus(focusCustomChat: false)
+    }
+
+    @objc private func onCheckForUpdates() {
+        UpdateManager.shared.checkForUpdates(interactive: true)
     }
 
     @objc private func onCheckAccessibility() {

@@ -38,6 +38,8 @@ private final class SettingsViewModel: ObservableObject {
     @Published var autoLoginOnQR: Bool = true
     @Published var launchAtLogin: Bool = false
     @Published var launchStatusMessage: String = ""
+    @Published var autoCheckUpdates: Bool = true
+    @Published var appVersionSummary: String = ""
 
     // Capture & Pin
     @Published var enableAXElementSnap: Bool = false
@@ -101,6 +103,8 @@ private final class SettingsViewModel: ObservableObject {
 
         autoLoginOnQR = prefs.autoLoginOnQR
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        autoCheckUpdates = prefs.autoCheckUpdates
+        appVersionSummary = "v\(UpdateManager.shared.currentVersionString) (Build \(UpdateManager.shared.currentBuildString))"
 
         enableAXElementSnap = prefs.enableAXElementSnap
         delayedCaptureSeconds = prefs.delayedCaptureSeconds
@@ -338,6 +342,16 @@ private final class SettingsViewModel: ObservableObject {
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
             launchStatusMessage = "请先将软件拖入「应用程序」文件夹，或在系统设置「登录项」中允许"
         }
+    }
+
+    func setAutoCheckUpdates(_ value: Bool) {
+        autoCheckUpdates = value
+        prefs.autoCheckUpdates = value
+        onSettingsChanged()
+    }
+
+    func checkForUpdatesNow() {
+        UpdateManager.shared.checkForUpdates(interactive: true)
     }
 
     // MARK: - Capture & Pin
@@ -604,6 +618,32 @@ private struct GeneralHotKeysTab: View {
                 }
             } header: {
                 Text("启动")
+            }
+
+            Section {
+                Toggle(isOn: Binding(
+                    get: { vm.autoCheckUpdates },
+                    set: { vm.setAutoCheckUpdates($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动检查新版本")
+                        Text("每天自动查询一次 GitHub Releases；当前版本 \(vm.appVersionSummary)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack {
+                    Text("发现新版本时自动弹窗展示更新日志，并支持校验 SHA-256 后一键替换重启。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("立即检查更新") {
+                        vm.checkForUpdatesNow()
+                    }
+                }
+            } header: {
+                Text("软件更新")
             }
 
             Section {

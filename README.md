@@ -139,6 +139,10 @@ macOS 的辅助功能（TCC）权限与代码签名绑定。如果使用默认�
 
 # 构建并打包 .dmg（输出至 dist/ 目录）
 ./scripts/build-dmg.sh
+
+# 一键测试、打包 Universal .zip / .dmg + SHA256SUMS.txt 并发布 GitHub Release
+./scripts/release.sh --dry-run
+./scripts/release.sh 1.2.1 --notes "更新说明"
 ```
 
 > **分发提示**：本地自签名证书仅适用于本机开发测试。若需向团队或外部用户公开发布，请使用 Apple Developer 证书签名并完成公证（Notarization）。

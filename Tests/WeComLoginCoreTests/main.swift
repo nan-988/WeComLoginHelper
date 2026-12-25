@@ -3971,5 +3971,141 @@ runTest("snipasteCategoryPinToggleAndDigitToolMapping") {
     try expect(SelectionGeometry.annotationTool(forDigitKey: "a", mosaicUsesBlur: false) == nil, "a should be unmapped")
 }
 
+// MARK: - Auto-Updater Tests
+
+runTest("semanticVersionParsingAndOrdering") {
+    guard let v120 = SemanticVersion(parsing: "v1.2.0"),
+          let v12 = SemanticVersion(parsing: "1.2"),
+          let v121 = SemanticVersion(parsing: "1.2.1"),
+          let v200 = SemanticVersion(parsing: "V2.0.0"),
+          let v120Beta1 = SemanticVersion(parsing: "1.2.0-beta.1"),
+          let v120Beta2 = SemanticVersion(parsing: "1.2.0-beta.2"),
+          let v120Beta10 = SemanticVersion(parsing: "1.2.0-beta.10") else {
+        throw AssertionFailure(description: "valid semantic versions failed to parse")
+    }
+    try expect(v120 == v12, "1.2 should equal v1.2.0")
+    try expect(v120.displayString == "v1.2.0", "displayString mismatch")
+    try expect(v120Beta1 < v120Beta2, "beta.1 < beta.2")
+    try expect(v120Beta2 < v120Beta10, "beta.2 < beta.10 numeric comparison")
+    try expect(v120Beta10 < v120, "pre-release must sort before release")
+    try expect(v120 < v121 && v121 < v200, "basic SemVer ordering failed")
+
+    try expect(SemanticVersion(parsing: "") == nil, "empty must fail")
+    try expect(SemanticVersion(parsing: "1") == nil, "single component must fail")
+    try expect(SemanticVersion(parsing: "1.2.x") == nil, "non-numeric patch must fail")
+    try expect(SemanticVersion(parsing: "1.2.3-") == nil, "empty pre-release must fail")
+}
+
+runTest("updateCheckerGitHubJSONAndAssetSelection") {
+    let json = #"""
+    {
+      "tag_name": "v1.3.0",
+      "name": "v1.3.0 — 测试发布",
+      "body": "- 新增自动更新\n- 修复问题",
+      "html_url": "https://github.com/nan-988/WeComLoginHelper/releases/tag/v1.3.0",
+      "published_at": "2026-12-25T10:00:00Z",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "evil.zip",
+          "browser_download_url": "https://evil.example.com/evil.zip",
+          "size": 1024
+        },
+        {
+          "name": "WeComLoginHelper-1.3.0-universal.zip",
+          "browser_download_url": "https://github.com/nan-988/WeComLoginHelper/releases/download/v1.3.0/WeComLoginHelper-1.3.0-universal.zip",
+          "size": 2500000
+        },
+        {
+          "name": "企微登录助手-1.3.0.dmg",
+          "browser_download_url": "https://objects.githubusercontent.com/release/dmg",
+          "size": 2600000
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "browser_download_url": "https://github.com/nan-988/WeComLoginHelper/releases/download/v1.3.0/SHA256SUMS.txt",
+          "size": 200
+        }
+      ]
+    }
+    """#.data(using: .utf8)!
+
+    let info = try UpdateChecker.parseGitHubReleaseJSON(json)
+    try expect(info.version == SemanticVersion(major: 1, minor: 3, patch: 0), "version mismatch")
+    try expect(info.zipAsset?.name == "WeComLoginHelper-1.3.0-universal.zip", "must ignore untrusted host zip and select universal zip")
+    try expect(info.dmgAsset?.name == "企微登录助手-1.3.0.dmg", "dmg asset mismatch")
+    try expect(info.checksumAsset?.name == "SHA256SUMS.txt", "checksum asset mismatch")
+    try expect(info.supportsAutoInstall, "zip + checksum should enable auto-install")
+
+    let httpURL = URL(string: "http://github.com/nan-988/WeComLoginHelper/releases/download/v1.3.0/a.zip")!
+    let userinfoURL = URL(string: "https://user:pass@github.com/a.zip")!
+    let portURL = URL(string: "https://github.com:8443/a.zip")!
+    try expect(!UpdateChecker.isAllowedDownloadURL(httpURL), "http URL must be rejected")
+    try expect(!UpdateChecker.isAllowedDownloadURL(userinfoURL), "userinfo URL must be rejected")
+    try expect(!UpdateChecker.isAllowedDownloadURL(portURL), "non-443 port URL must be rejected")
+
+    let draftJSON = #"{"tag_name":"v1.4.0","html_url":"https://github.com/nan-988/WeComLoginHelper/releases/tag/v1.4.0","draft":true}"#.data(using: .utf8)!
+    var sawDraftError = false
+    do {
+        _ = try UpdateChecker.parseGitHubReleaseJSON(draftJSON)
+    } catch UpdateCheckerError.draftOrInvalidRelease {
+        sawDraftError = true
+    }
+    try expect(sawDraftError, "draft release must be rejected")
+}
+
+runTest("updateCheckerEvaluationAndSkipLogic") {
+    let rel = ReleaseInfo(
+        tagName: "v1.3.0",
+        version: SemanticVersion(major: 1, minor: 3, patch: 0),
+        title: "v1.3.0",
+        notes: "notes",
+        htmlURL: URL(string: "https://github.com/nan-988/WeComLoginHelper/releases/tag/v1.3.0")!,
+        publishedAt: nil,
+        zipAsset: nil,
+        dmgAsset: nil,
+        checksumAsset: nil
+    )
+    try expect(UpdateChecker.evaluate(currentVersion: "1.3.0", release: rel, skippedVersion: nil, ignoreSkipped: false) == .upToDate(current: rel.version, latest: rel.version), "equal version must be upToDate")
+    try expect(UpdateChecker.evaluate(currentVersion: "1.4.0", release: rel, skippedVersion: nil, ignoreSkipped: false) == .upToDate(current: SemanticVersion(major: 1, minor: 4, patch: 0), latest: rel.version), "newer current must be upToDate")
+    try expect(UpdateChecker.evaluate(currentVersion: "1.2.0", release: rel, skippedVersion: "v1.3.0", ignoreSkipped: false) == .skipped(rel), "skipped version must be respected in background")
+    try expect(UpdateChecker.evaluate(currentVersion: "1.2.0", release: rel, skippedVersion: "1.3.0", ignoreSkipped: true) == .updateAvailable(rel), "interactive check must ignore skipped version")
+    try expect(UpdateChecker.evaluate(currentVersion: "1.2.0", release: rel, skippedVersion: "1.2.5", ignoreSkipped: false) == .updateAvailable(rel), "newer version than skipped must notify")
+}
+
+runTest("updateCheckerSHA256ParsingAndVerification") {
+    let payload = Data("hello-wecom-update".utf8)
+    let digest = UpdateChecker.sha256Hex(of: payload)
+    try expect(digest.count == 64, "SHA256 hex length must be 64")
+    try expect(UpdateChecker.verifySHA256(data: payload, expectedHex: digest.uppercased()), "uppercase valid digest must pass")
+    try expect(!UpdateChecker.verifySHA256(data: Data("tampered".utf8), expectedHex: digest), "tampered data must fail")
+    try expect(!UpdateChecker.verifySHA256(data: payload, expectedHex: "short"), "invalid hex must fail")
+
+    let sums = """
+    # comment
+    \(digest)  WeComLoginHelper-1.3.0-universal.zip
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *./企微登录助手-1.3.0.dmg
+    """
+    try expect(UpdateChecker.parseSHA256Sums(sums, matchingFileName: "WeComLoginHelper-1.3.0-universal.zip") == digest, "standard two-space format failed")
+    try expect(UpdateChecker.parseSHA256Sums(sums, matchingFileName: "企微登录助手-1.3.0.dmg") == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "star+dot-slash format failed")
+    try expect(UpdateChecker.parseSHA256Sums(sums, matchingFileName: "missing.zip") == nil, "missing file must return nil")
+}
+
+runTest("updateCheckerRelaunchScriptSafety") {
+    let script = UpdateChecker.buildRelaunchScript(
+        currentPID: 12345,
+        sourceAppPath: "/tmp/it's a test/企微登录助手.app",
+        targetAppPath: "/Applications/企微登录助手.app",
+        backupAppPath: "/tmp/backup.app",
+        cleanupDirPath: "/tmp/cleanup"
+    )
+    try expect(script.contains("PID=12345"), "script must contain PID")
+    try expect(script.contains("'/tmp/it'\\''s a test/企微登录助手.app'"), "single quotes must be safely escaped")
+    try expect(script.contains("/usr/bin/ditto"), "script must use ditto for app copy")
+    try expect(script.contains("BACKUP_APP"), "script must include rollback backup")
+    try expect(!script.contains("xattr"), "script must NEVER strip quarantine xattr")
+}
+
 print("Summary: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

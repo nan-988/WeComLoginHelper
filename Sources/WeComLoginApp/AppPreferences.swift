@@ -32,6 +32,9 @@ public final class AppPreferences {
         static let pinDoubleClickAction = "WeComLoginHelper.pinDoubleClickAction"
         static let quickSaveDirectoryPath = "WeComLoginHelper.quickSaveDirectoryPath"
         static let defaultSaveFormat = "WeComLoginHelper.defaultSaveFormat"
+        static let autoCheckUpdates = "WeComLoginHelper.autoCheckUpdates"
+        static let skippedUpdateVersion = "WeComLoginHelper.skippedUpdateVersion"
+        static let lastUpdateCheckTimestamp = "WeComLoginHelper.lastUpdateCheckTimestamp"
     }
 
     public let presetChats = ["文件传输助手"]
@@ -224,6 +227,29 @@ public final class AppPreferences {
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: Key.defaultSaveFormat)
         }
+    }
+
+    // MARK: - Updates
+
+    public var autoCheckUpdates: Bool {
+        get { boolOrDefault(Key.autoCheckUpdates, defaultValue: true) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.autoCheckUpdates) }
+    }
+
+    public var skippedUpdateVersion: String? {
+        get { UserDefaults.standard.string(forKey: Key.skippedUpdateVersion) }
+        set {
+            if let value = newValue, !value.isEmpty {
+                UserDefaults.standard.set(value, forKey: Key.skippedUpdateVersion)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Key.skippedUpdateVersion)
+            }
+        }
+    }
+
+    public var lastUpdateCheckTimestamp: TimeInterval {
+        get { UserDefaults.standard.double(forKey: Key.lastUpdateCheckTimestamp) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.lastUpdateCheckTimestamp) }
     }
 
     // MARK: - WeCom Login Preferences
