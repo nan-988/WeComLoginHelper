@@ -19,126 +19,253 @@ struct LoginCat: View {
         .padding(-6)
     }
 
-    private let milk = CGColor(red: 1, green: 0.973, blue: 0.9, alpha: 1)
-    private let outline = CGColor(red: 0.67, green: 0.54, blue: 0.45, alpha: 1)
-    private let ink = CGColor(red: 0.26, green: 0.18, blue: 0.17, alpha: 1)
-    private let pink = CGColor(red: 1, green: 0.62, blue: 0.61, alpha: 1)
+    private let snow = CGColor(red: 1, green: 0.992, blue: 0.969, alpha: 1)
+    private let frost = CGColor(red: 0.84, green: 0.88, blue: 0.92, alpha: 1)
+    private let silver = CGColor(red: 0.73, green: 0.76, blue: 0.81, alpha: 1)
+    private let stripe = CGColor(red: 0.31, green: 0.34, blue: 0.42, alpha: 1)
+    private let ink = CGColor(red: 0.13, green: 0.15, blue: 0.21, alpha: 1)
+    private let pink = CGColor(red: 1, green: 0.63, blue: 0.66, alpha: 1)
 
     private func draw(in cg: CGContext) {
         let loading = feedback == .loading
         let happy: Bool
         let sad: Bool
         let waving: Bool
+        let checked: Bool
         switch feedback {
-        case .succeeded: (happy, sad, waving) = (true, false, false)
-        case .failed: (happy, sad, waving) = (false, true, false)
-        case .manualConfirm: (happy, sad, waving) = (false, false, true)
-        case .takeover(_, let confirmed): (happy, sad, waving) = (confirmed, !confirmed, false)
-        case .loading: (happy, sad, waving) = (false, false, false)
+        case .succeeded: (happy, sad, waving, checked) = (true, false, false, true)
+        case .failed: (happy, sad, waving, checked) = (false, true, false, false)
+        case .manualConfirm: (happy, sad, waving, checked) = (false, false, true, false)
+        case .takeover(_, let confirmed): (happy, sad, waving, checked) = (false, false, false, confirmed)
+        case .loading: (happy, sad, waving, checked) = (false, false, false, false)
         }
         let breath = loading ? sin(time * 3.7) : 0
         let bounce = happy ? exp(-6 * time) * sin(15 * time) : 0
-        cg.translateBy(x: 40, y: 74 - 1.5 * breath - 5 * bounce)
-        cg.scaleBy(x: 1 + 0.08 * bounce, y: 1 + 0.014 * breath + 0.11 * bounce)
-        cg.translateBy(x: -40, y: -74)
+        cg.translateBy(x: 40, y: 74 - breath - 2 * bounce)
+        cg.scaleBy(x: 1 + 0.07 * bounce, y: 1 + 0.012 * breath + 0.065 * bounce)
+        cg.translateBy(x: 0, y: -74)
         let twitch = loading ? pow(max(0, sin(time * 2.65)), 6.0) * sin(23 * time) : 0
         let droop = sad ? 1 - exp(-12 * time) : 0
-        head(in: cg, droop: droop, twitch: twitch)
         let blink = abs((time + 1.6).truncatingRemainder(dividingBy: 3.3) - 2.8)
-        face(in: cg, happy: happy, sad: sad, blink: loading ? min(1, blink / 0.095) : 1)
-        phone(in: cg, loading: loading, checked: happy)
-        paw(in: cg, x: 22, y: 64, angle: 0.32)
-        let wave = waving ? sin(time * 13) : 0
-        paw(in: cg, x: waving ? 69 + 3 * wave : 58, y: waving ? 52 : 64, angle: waving ? wave * 0.45 : -0.32)
-        if case .succeeded = feedback, time < 1.15 { sparkles(in: cg) }
-    }
-
-    private func head(in cg: CGContext, droop: Double, twitch: Double) {
-        // Draw each ear into the cheek contour so its tip can fold without a visible joint.
-        let lx = 13 - 10 * droop + 3 * twitch, ly = 6 + 16 * droop + 2 * twitch
-        let rx = 67 + 10 * droop + 2 * twitch, ry = 6 + 16 * droop - 2 * twitch
-        cg.move(to: CGPoint(x: 8, y: 31))
-        cg.addCurve(to: CGPoint(x: lx, y: ly), control1: CGPoint(x: 7, y: 23), control2: CGPoint(x: lx - 4, y: ly + 2))
-        cg.addCurve(to: CGPoint(x: 28, y: 14), control1: CGPoint(x: lx + 4, y: ly - 3), control2: CGPoint(x: 24, y: 10))
-        cg.addCurve(to: CGPoint(x: 52, y: 14), control1: CGPoint(x: 35, y: 11), control2: CGPoint(x: 45, y: 11))
-        cg.addCurve(to: CGPoint(x: rx, y: ry), control1: CGPoint(x: 56, y: 10), control2: CGPoint(x: rx - 4, y: ry - 3))
-        cg.addCurve(to: CGPoint(x: 72, y: 31), control1: CGPoint(x: rx + 4, y: ry + 2), control2: CGPoint(x: 73, y: 23))
-        cg.addCurve(to: CGPoint(x: 65, y: 59), control1: CGPoint(x: 80, y: 43), control2: CGPoint(x: 74, y: 54))
-        cg.addCurve(to: CGPoint(x: 15, y: 59), control1: CGPoint(x: 54, y: 66), control2: CGPoint(x: 26, y: 66))
-        cg.addCurve(to: CGPoint(x: 8, y: 31), control1: CGPoint(x: 6, y: 54), control2: CGPoint(x: 0, y: 43))
-        cg.closePath()
-        cg.setLineWidth(2)
-        cg.setStrokeColor(outline)
-        cg.setFillColor(milk)
-        cg.drawPath(using: .fillStroke)
-        for (x, y, side) in [(lx, ly, 1.0), (rx, ry, -1.0)] {
-            cg.saveGState()
-            cg.translateBy(x: x, y: y)
-            cg.scaleBy(x: side, y: 1)
-            cg.rotate(by: -droop * 0.96)
-            cg.move(to: CGPoint(x: 0, y: 15))
-            cg.addQuadCurve(to: CGPoint(x: 2, y: 5), control: CGPoint(x: -1, y: 7))
-            cg.addQuadCurve(to: CGPoint(x: 10, y: 10), control: CGPoint(x: 4, y: 4))
-            cg.addQuadCurve(to: CGPoint(x: 0, y: 15), control: CGPoint(x: 5, y: 11))
-            cg.setFillColor(pink)
-            cg.fillPath()
-            cg.restoreGState()
-        }
-        cg.setStrokeColor(CGColor(red: 0.95, green: 0.82, blue: 0.65, alpha: 0.85))
-        cg.setLineWidth(3.5)
-        for x in [34, 40, 46] {
-            cg.move(to: CGPoint(x: x, y: 15))
-            cg.addLine(to: CGPoint(x: x, y: x == 40 ? 21 : 18))
-        }
-        cg.strokePath()
-    }
-
-    private func face(in cg: CGContext, happy: Bool, sad: Bool, blink: CGFloat) {
         for side in [-1.0, 1.0] {
             cg.saveGState()
-            cg.translateBy(x: 40, y: 0)
             cg.scaleBy(x: side, y: 1)
-            cg.setFillColor(pink.copy(alpha: 0.56)!)
-            cg.fillEllipse(in: CGRect(x: 16, y: 41, width: 12, height: 6))
-            cg.setLineWidth(1.6)
-            cg.setStrokeColor(outline)
-            cg.move(to: CGPoint(x: 27, y: 42))
-            cg.addLine(to: CGPoint(x: 38, y: 40))
-            cg.move(to: CGPoint(x: 27, y: 47))
-            cg.addLine(to: CGPoint(x: 36, y: 50))
-            cg.strokePath()
-            cg.setStrokeColor(ink)
-            cg.setLineWidth(3.4)
-            if happy || sad {
-                cg.move(to: CGPoint(x: 8, y: happy ? 37 : 35))
-                cg.addQuadCurve(to: CGPoint(x: 19, y: 37), control: CGPoint(x: 13, y: happy ? 25 : 42))
-                cg.strokePath()
-                if sad {
-                    cg.setLineWidth(2.3)
-                    cg.move(to: CGPoint(x: 9, y: 28))
-                    cg.addQuadCurve(to: CGPoint(x: 17, y: 31), control: CGPoint(x: 12, y: 32))
-                    cg.strokePath()
-                }
-            } else {
-                let height = max(2, 12 * blink)
-                cg.setFillColor(ink)
-                cg.fillEllipse(in: CGRect(x: 8, y: 35 - height / 2, width: 10, height: height))
-                if blink > 0.55 {
-                    cg.setFillColor(.white)
-                    cg.fillEllipse(in: CGRect(x: 10, y: 31, width: 3.7, height: 3.7))
-                    cg.fillEllipse(in: CGRect(x: 14, y: 36, width: 1.9, height: 1.9))
-                }
-            }
+            ruff(in: cg, breath: breath)
+            ear(in: cg, droop: droop, twitch: twitch * (side > 0 ? 1 : -0.6))
             cg.restoreGState()
         }
-        cg.setFillColor(CGColor(red: 0.85, green: 0.48, blue: 0.45, alpha: 1))
-        cg.fillEllipse(in: CGRect(x: 37.2, y: 38, width: 5.6, height: 3.8))
-        cg.setStrokeColor(ink)
-        cg.setLineWidth(2)
-        cg.move(to: CGPoint(x: 33, y: 44))
-        cg.addQuadCurve(to: CGPoint(x: 40, y: 42), control: CGPoint(x: 37, y: sad ? 40 : 49))
-        cg.addQuadCurve(to: CGPoint(x: 47, y: 44), control: CGPoint(x: 43, y: sad ? 40 : 49))
-        cg.strokePath()
+        head(in: cg, happy: happy, sad: sad, blink: loading ? min(1, blink / 0.095) : 1, calm: checked && !happy)
+        cg.translateBy(x: -40, y: 0)
+        cg.saveGState()
+        cg.translateBy(x: 8, y: 18)
+        cg.scaleBy(x: 0.8, y: 0.8)
+        phone(in: cg, loading: loading, checked: checked)
+        cg.restoreGState()
+        paw(in: cg, x: 24, y: 68, angle: 0.32)
+        let wave = waving ? sin(time * 13) : 0
+        paw(in: cg, x: waving ? 72 + 3 * wave : 56, y: waving ? 55 : 68, angle: waving ? wave * 0.45 : -0.32)
+        if happy && time < 1.15 { sparkles(in: cg) }
+    }
+
+    private func ruff(in cg: CGContext, breath: Double) {
+        cg.saveGState()
+        cg.scaleBy(x: 1 + 0.025 * breath, y: 1)
+        cg.start(-0.5, 40)
+        cg.quad(25, 32, 38, 55)
+        cg.line(32, 54)
+        cg.quad(39, 60, 39, 68)
+        cg.line(33, 64)
+        cg.quad(35, 71, 32, 75)
+        cg.line(28, 71)
+        cg.quad(24, 78, 17, 80)
+        cg.line(18, 76)
+        cg.quad(10, 82, -0.5, 80)
+        cg.paint(frost)
+        cg.start(-0.5, 43)
+        cg.line(27, 45)
+        cg.quad(33, 49, 34, 59)
+        cg.line(28, 55)
+        cg.quad(33, 60, 32, 68)
+        cg.line(26, 63)
+        cg.quad(26, 70, 18, 75)
+        cg.line(18, 70)
+        cg.quad(11, 76, -0.5, 78)
+        cg.paint(snow)
+        cg.restoreGState()
+    }
+
+    private func ear(in cg: CGContext, droop: Double, twitch: Double) {
+        // Rotate the whole ear, including the lynx tips and the long white inner tufts.
+        cg.saveGState()
+        cg.translateBy(x: 20, y: 26)
+        cg.rotate(by: 1.57 * droop + 0.11 * twitch)
+        cg.scaleBy(x: 1, y: 1 - 0.19 * droop)
+        cg.translateBy(x: -20, y: -26)
+        cg.start(12, 33)
+        cg.curve(5, 23, 15, 10, 25, 4)
+        cg.quad(28, 2, 28, -5)
+        cg.quad(30, -1, 29, 4)
+        cg.line(33, -2)
+        cg.quad(33, 3, 30, 8)
+        cg.line(34, 5)
+        cg.quad(31, 11, 32, 16)
+        cg.quad(34, 25, 29, 36)
+        cg.paint(silver, edge: frost, width: 1.2)
+        cg.start(22, 7)
+        cg.quad(28, 4, 28, -4)
+        cg.line(29, 5)
+        cg.line(32, 0)
+        cg.line(29, 11)
+        cg.line(26, 8)
+        cg.line(23, 12)
+        cg.paint(stripe)
+        cg.start(15, 28)
+        cg.quad(10, 20, 26, 9)
+        cg.quad(31, 18, 27, 31)
+        cg.paint(pink, edge: stripe, width: 1.6)
+        cg.start(12, 24)
+        cg.line(19, 19)
+        cg.line(17, 23)
+        cg.quad(24, 19, 25, 13)
+        cg.quad(27, 18, 23, 23)
+        cg.line(29, 19)
+        cg.quad(28, 24, 24, 26)
+        cg.line(30, 24)
+        cg.line(26, 33)
+        cg.paint(snow)
+        cg.restoreGState()
+    }
+
+    private func head(in cg: CGContext, happy: Bool, sad: Bool, blink: Double, calm: Bool) {
+        cg.setFillColor(silver)
+        cg.fillEllipse(in: CGRect(x: -29, y: 17, width: 58, height: 42))
+        for side in [-1.0, 1.0] {
+            cg.saveGState()
+            cg.scaleBy(x: side, y: 1)
+            // The silver cheek locks fan out over the outer white ruff.
+            cg.start(-0.5, 18)
+            cg.quad(6, 14, 12, 17)
+            cg.line(9, 18)
+            cg.quad(23, 18, 28, 31)
+            cg.line(31, 29)
+            cg.line(31, 35)
+            cg.quad(36, 38, 38, 43)
+            cg.line(33, 42)
+            cg.quad(35, 47, 39, 49)
+            cg.quad(35, 51, 30, 50)
+            cg.line(33, 55)
+            cg.quad(24, 54, 18, 51)
+            cg.line(14, 57)
+            cg.line(-0.5, 58)
+            cg.paint(silver)
+            cg.start(-0.5, 35)
+            cg.quad(10, 24, 22, 29)
+            cg.line(17, 30)
+            cg.quad(22, 31, 25, 35)
+            cg.line(19, 42)
+            cg.line(27, 40)
+            cg.line(23, 44)
+            cg.line(33, 48)
+            cg.line(26, 48)
+            cg.line(29, 53)
+            cg.line(21, 51)
+            cg.line(22, 56)
+            cg.line(-0.5, 59)
+            cg.paint(frost)
+            cg.start(24, 25)
+            cg.quad(22, 29, 15, 30)
+            cg.quad(24, 31, 27, 29)
+            cg.paint(stripe)
+            cg.start(31, 33)
+            cg.quad(28, 39, 20, 39)
+            cg.quad(25, 35, 31, 33)
+            cg.paint(stripe)
+            cg.start(34, 41)
+            cg.quad(30, 45, 23, 43)
+            cg.line(31, 40)
+            cg.paint(stripe)
+            cg.setFillColor(pink.copy(alpha: happy ? 0.8 : 0.5)!)
+            cg.fillEllipse(in: CGRect(x: 15, y: 43, width: 10, height: 4.5))
+            eye(in: cg, happy: happy, sad: sad, blink: blink, calm: calm)
+            cg.restoreGState()
+        }
+        // A tapered M, with two shorter guard stripes on the temples.
+        cg.start(-14, 28)
+        cg.quad(-10, 24, -10, 17)
+        cg.quad(-5, 17, 0, 24)
+        cg.quad(5, 17, 10, 17)
+        cg.quad(10, 24, 14, 28)
+        cg.quad(8, 27, 7, 22)
+        cg.quad(3, 25, 0, 31)
+        cg.quad(-3, 25, -7, 22)
+        cg.quad(-8, 27, -14, 28)
+        cg.paint(stripe)
+        muzzle(in: cg, sad: sad)
+        if sad {
+            cg.saveGState()
+            cg.translateBy(x: 25, y: 26 + 1.4 * sin(5 * time))
+            cg.start(0, -6)
+            cg.curve(-2, -3, -8, 5, 0, 6)
+            cg.curve(8, 5, 2, -3, 0, -6)
+            cg.paint(CGColor(red: 0.33, green: 0.76, blue: 1, alpha: 1), edge: snow, width: 1.2)
+            cg.setFillColor(.white)
+            cg.fillEllipse(in: CGRect(x: -2, y: 0, width: 2, height: 3))
+            cg.restoreGState()
+        }
+    }
+
+    private func eye(in cg: CGContext, happy: Bool, sad: Bool, blink: Double, calm: Bool) {
+        if happy || sad || calm {
+            cg.start(7, happy ? 39 : 36)
+            cg.quad(13, happy ? 27 : 44, 20, happy ? 39 : 36)
+            cg.stroke(ink, width: 3.2)
+            if sad {
+                cg.start(8, 30)
+                cg.quad(12, 34, 18, 31)
+                cg.stroke(stripe, width: 2.3)
+            }
+            return
+        }
+        cg.saveGState()
+        cg.translateBy(x: 13, y: 37)
+        cg.scaleBy(x: 1, y: max(0.1, blink))
+        cg.start(-7, 1)
+        cg.curve(-7, -6, -2, -9, 7, -6)
+        cg.curve(8, 3, 3, 8, -3, 6)
+        cg.quad(-7, 5, -7, 1)
+        cg.paint(CGColor(red: 1, green: 0.73, blue: 0.26, alpha: 1), edge: ink, width: 2)
+        cg.setFillColor(ink)
+        cg.fillEllipse(in: CGRect(x: -5.5, y: -6.4, width: 9.6, height: 10.8))
+        cg.setFillColor(.white)
+        cg.fillEllipse(in: CGRect(x: -4.7, y: -5, width: 4.2, height: 4.2))
+        cg.fillEllipse(in: CGRect(x: 1, y: 1, width: 2.2, height: 2.2))
+        cg.restoreGState()
+    }
+
+    private func muzzle(in cg: CGContext, sad: Bool) {
+        cg.start(0, 43)
+        cg.curve(13, 39, 16, 46, 14, 52)
+        cg.quad(13, 58, 0, 57)
+        cg.quad(-13, 58, -14, 52)
+        cg.curve(-16, 46, -13, 39, 0, 43)
+        cg.paint(snow)
+        cg.start(-4, 45)
+        cg.quad(0, 42, 4, 45)
+        cg.quad(0, 52, -4, 45)
+        cg.paint(pink, edge: stripe, width: 1.25)
+        for side in [-1.0, 1.0] {
+            cg.saveGState()
+            cg.scaleBy(x: side, y: 1)
+            cg.start(0, 49)
+            cg.quad(3, sad ? 48 : 55, 7, sad ? 52 : 50)
+            cg.stroke(ink, width: 1.9)
+            cg.start(12, 48)
+            cg.quad(27, 44, 42, 46)
+            cg.start(12, 51)
+            cg.quad(30, 50, 41, 56)
+            cg.stroke(.white, width: 1.45)
+            cg.restoreGState()
+        }
     }
 
     private func phone(in cg: CGContext, loading: Bool, checked: Bool) {
@@ -178,13 +305,15 @@ struct LoginCat: View {
         cg.saveGState()
         cg.translateBy(x: x, y: y)
         cg.rotate(by: angle)
-        cg.move(to: CGPoint(x: -8, y: -3))
-        cg.addCurve(to: CGPoint(x: 8, y: -3), control1: CGPoint(x: -8, y: -13), control2: CGPoint(x: 8, y: -13))
-        cg.addCurve(to: CGPoint(x: -8, y: -3), control1: CGPoint(x: 11, y: 12), control2: CGPoint(x: -11, y: 12))
-        cg.setStrokeColor(outline)
-        cg.setLineWidth(1.7)
-        cg.setFillColor(milk)
-        cg.drawPath(using: .fillStroke)
+        cg.start(-8, 0)
+        cg.quad(-10, -8, -4, -7)
+        cg.quad(0, -13, 4, -7)
+        cg.quad(10, -8, 8, 0)
+        cg.line(9, 3)
+        cg.line(7, 2)
+        cg.curve(6, 10, -6, 10, -7, 2)
+        cg.line(-9, 3)
+        cg.paint(snow, edge: silver, width: 1.4)
         cg.setFillColor(pink)
         cg.fillEllipse(in: CGRect(x: -3.6, y: -1, width: 7.2, height: 5.5))
         for x in [-4, 0, 4] {
@@ -212,5 +341,29 @@ struct LoginCat: View {
             cg.fillPath()
             cg.restoreGState()
         }
+    }
+}
+
+// Bézier coordinates are in the portrait's 80-unit drawing space, control points first.
+private extension CGContext {
+    func start(_ x: CGFloat, _ y: CGFloat) { move(to: CGPoint(x: x, y: y)) }
+    func line(_ x: CGFloat, _ y: CGFloat) { addLine(to: CGPoint(x: x, y: y)) }
+    func quad(_ cx: CGFloat, _ cy: CGFloat, _ x: CGFloat, _ y: CGFloat) {
+        addQuadCurve(to: CGPoint(x: x, y: y), control: CGPoint(x: cx, y: cy))
+    }
+    func curve(_ ax: CGFloat, _ ay: CGFloat, _ bx: CGFloat, _ by: CGFloat, _ x: CGFloat, _ y: CGFloat) {
+        addCurve(to: CGPoint(x: x, y: y), control1: CGPoint(x: ax, y: ay), control2: CGPoint(x: bx, y: by))
+    }
+    func paint(_ color: CGColor, edge: CGColor? = nil, width: CGFloat = 1) {
+        closePath()
+        setFillColor(color)
+        if let edge { setStrokeColor(edge) }
+        setLineWidth(width)
+        drawPath(using: edge == nil ? .fill : .fillStroke)
+    }
+    func stroke(_ color: CGColor, width: CGFloat) {
+        setStrokeColor(color)
+        setLineWidth(width)
+        strokePath()
     }
 }
