@@ -145,8 +145,35 @@ public final class LiveWeComBackend: WeComFlowBackend {
     private var readState: ConfirmReadState?
     private var polls = 0
     private var stateChanges = 0
+    private struct TrackedConfirmWindow {
+        let window: AXUIElement
+        var webArea: AXUIElement?
+        var loginButton: AXUIElement?
+        var closeButton: AXUIElement?
+    }
+    private struct ConfirmTimingStats {
+        var windowListDuration: Duration = .zero
+        var webAreaLookupDuration: Duration = .zero
+        var webContentWalkDuration: Duration = .zero
+        var waitStarted: ContinuousClock.Instant?
+        var waitEnded: ContinuousClock.Instant?
+        var cacheHits = 0
+        var cacheMisses = 0
+        var cacheInvalidations = 0
+
+        func formatted(polls: Int) -> String? {
+            guard polls > 0 || waitStarted != nil else { return nil }
+            func ms(_ d: Duration) -> Int { Int(d / .milliseconds(1)) }
+            let totalMs = waitStarted.map { ms($0.duration(to: waitEnded ?? .now)) } ?? 0
+            return "confirmPolls=\(polls) confirmListMs=\(ms(windowListDuration)) " +
+                "confirmLookupMs=\(ms(webAreaLookupDuration)) confirmWalkMs=\(ms(webContentWalkDuration)) " +
+                "confirmTotalMs=\(totalMs) confirmCache=\(cacheHits)/\(cacheMisses)/\(cacheInvalidations)"
+        }
+    }
     public var confirmWaitDetail: String? { readState?.rawValue }
-    private var windowMap: [String: (window: AXUIElement, loginButton: AXUIElement?, closeButton: AXUIElement?)] = [:]
+    public var confirmTimingSummary: String? { confirmStats.formatted(polls: polls) }
+    private var confirmStats = ConfirmTimingStats()
+    private var windowMap: [String: TrackedConfirmWindow] = [:]
 
     public init(options: LoginOptions) {
         self.options = options
@@ -492,7 +519,7 @@ public final class LiveWeComBackend: WeComFlowBackend {
         }
         try throwIfTakenOver("写入链接前", wrote: false)
         guard isChatHeaderMatching(expectedChat),
-              let current = WeComDriver.findComposeInputArea(in: mainWin), CFEqual(area, current) else {
+              let current = WeComDriver.findComposeInputArea(in: mainWin, path: &editorPath), CFEqual(area, current) else {
             markUserTakeover(.chatSwitched)
             try throwIfTakenOver("写入链接前", wrote: false)
             throw WeComDriverError.chatSwitchFailed(expectedChat)
@@ -537,14 +564,14 @@ public final class LiveWeComBackend: WeComFlowBackend {
         }
     }
 
-    public func countMatchingMessageLinks(url: String) -> Int {
-        guard let mainWin else { return 0 }
-        if msgTable == nil {
-            msgTable = WeComDriver.findMessageTable(in: mainWin, excludingConvTable: convTable)
-        }
-        guard let table = msgTable else { return 0 }
-        guard let rows = AXHelper.attribute(table, kAXRowsAttribute) as? [AXUIElement] else {
-            return WeComDriver.matchingMessageLinks(url: url, inTable: table).count
+    public func countMatchingMessageLinks(url: String) -> Int? {
+        guard let mainWin else { return nil }
+        guard let rows = WeComDriver.readMessageRows(
+            cachedTable: &msgTable,
+            relocate: { WeComDriver.findMessageTable(in: mainWin, excludingConvTable: self.convTable) },
+            fetchRows: { AXHelper.attribute($0, kAXRowsAttribute) as? [AXUIElement] }
+        ) else {
+            return nil
         }
         preSendRowCount = rows.count
         return WeComDriver.matchingMessageLinks(url: url, inRows: rows).count
@@ -584,9 +611,16 @@ public final class LiveWeComBackend: WeComFlowBackend {
     }
 
     public func hasNewMatchingMessageLink(url: String, previousCount: Int) -> Bool {
-        guard let table = msgTable else { return countMatchingMessageLinks(url: url) > previousCount }
         defer { messagePollAttempt += 1 }
-        return WeComDriver.matchingMessageLinks(url: url, inTable: table, exceeding: previousCount,
+        guard let mainWin else { return false }
+        guard let rows = WeComDriver.readMessageRows(
+            cachedTable: &msgTable,
+            relocate: { WeComDriver.findMessageTable(in: mainWin, excludingConvTable: self.convTable) },
+            fetchRows: { AXHelper.attribute($0, kAXRowsAttribute) as? [AXUIElement] }
+        ) else {
+            return false
+        }
+        return WeComDriver.matchingMessageLinks(url: url, inRows: rows, exceeding: previousCount,
                                                 pollAttempt: messagePollAttempt).count > previousCount
     }
 
@@ -692,13 +726,14 @@ public final class LiveWeComBackend: WeComFlowBackend {
                 confirmed: false
             )
         }
-        if msgTable == nil {
-            msgTable = WeComDriver.findMessageTable(in: mainWin, excludingConvTable: convTable)
-        }
-        guard let table = msgTable else {
+        guard let rows = WeComDriver.readMessageRows(
+            cachedTable: &msgTable,
+            relocate: { WeComDriver.findMessageTable(in: mainWin, excludingConvTable: self.convTable) },
+            fetchRows: { AXHelper.attribute($0, kAXRowsAttribute) as? [AXUIElement] }
+        ) else {
             throw WeComDriverError.messageNotDetected
         }
-        let links = WeComDriver.matchingMessageLinks(url: url, inTable: table, exceeding: previousCount)
+        let links = WeComDriver.matchingMessageLinks(url: url, inRows: rows, exceeding: previousCount)
         guard links.count > previousCount, let targetLink = links.last else {
             throw WeComDriverError.messageNotDetected
         }
@@ -732,12 +767,18 @@ public final class LiveWeComBackend: WeComFlowBackend {
 
     public func pollNewConfirmWindows() -> [ConfirmWindowCandidate] {
         polls += 1
+        let pollStart = ContinuousClock.now
+        if confirmStats.waitStarted == nil {
+            confirmStats.waitStarted = pollStart
+        }
         var state = ConfirmReadState.noWindow
         let listed = readWindows()
         let created = stealthGuard?.takeCreatedWindows() ?? []
         let direct = WeComDriver.directWindows(for: pid)
+        confirmStats.windowListDuration += pollStart.duration(to: .now)
         let windows = windowLookup?.candidates(listed: listed ?? [], direct: direct, created: created) ?? []
         defer {
+            confirmStats.waitEnded = .now
             if state != readState {
                 readState = state
                 stateChanges += 1
@@ -755,30 +796,77 @@ public final class LiveWeComBackend: WeComFlowBackend {
         }
         var candidates: [ConfirmWindowCandidate] = []
         for win in windows {
-            var owner: pid_t = 0
-            guard AXUIElementGetPid(win, &owner) == .success, owner == pid,
-                  AXHelper.stringAttribute(win, kAXRoleAttribute) == kAXWindowRole else { continue }
+            let existing = windowMap.first(where: { CFEqual($0.value.window, win) })
+            if existing == nil {
+                var owner: pid_t = 0
+                guard AXUIElementGetPid(win, &owner) == .success, owner == pid,
+                      AXHelper.stringAttribute(win, kAXRoleAttribute) == kAXWindowRole else { continue }
+            }
             if AXHelper.boolAttribute(win, kAXMinimizedAttribute) { continue }
-            guard let info = WeComDriver.inspectConfirmWindow(win, policy: options.confirmPagePolicy) else {
+
+            let winID = existing?.key ?? String(windowMap.count)
+            var tracked = existing?.value ?? TrackedConfirmWindow(window: win)
+            var cachedWeb = tracked.webArea
+            var lookupDur: Duration = .zero
+            var walkDur: Duration = .zero
+
+            let readResult = WeComDriver.readWithCachedWebArea(
+                cached: &cachedWeb,
+                validateOwnership: { web in
+                    WeComDriver.isOwnedByMainWindow(web, mainWin: win)
+                },
+                readSnapshot: { web in
+                    let t0 = ContinuousClock.now
+                    defer { walkDur += t0.duration(to: .now) }
+                    return WeComDriver.readConfirmWebSnapshot(from: web, policy: options.confirmPagePolicy)
+                },
+                findWebArea: {
+                    let t0 = ContinuousClock.now
+                    defer { lookupDur += t0.duration(to: .now) }
+                    return WeComDriver.findConfirmWebArea(in: win)
+                }
+            )
+            confirmStats.webAreaLookupDuration += lookupDur
+            confirmStats.webContentWalkDuration += walkDur
+
+            guard let result = readResult else {
+                tracked.webArea = nil
+                if existing != nil {
+                    windowMap[winID] = tracked
+                }
                 if candidates.isEmpty { state = .noWebArea }
                 continue
             }
-            let winID = windowMap.first(where: { CFEqual($0.value.window, win) })?.key ?? String(windowMap.count)
-            windowMap[winID] = (win, info.loginButton, info.closeButton)
-            state = windowMap.count > 1 ? .multiple : .classify(info.snapshot, verdict: info.verdict)
+            switch result.outcome {
+            case .cacheHit: confirmStats.cacheHits += 1
+            case .cacheMiss: confirmStats.cacheMisses += 1
+            case .cacheInvalidated: confirmStats.cacheInvalidations += 1
+            }
+
+            tracked.webArea = result.webArea
+            tracked.loginButton = result.snapshot.loginButton
+            if tracked.closeButton == nil {
+                tracked.closeButton = WeComDriver.findCloseButton(in: win)
+            }
+            windowMap[winID] = tracked
+            state = windowMap.count > 1 ? .multiple : .classify(result.snapshot.snapshot, verdict: result.snapshot.verdict)
             candidates.append(ConfirmWindowCandidate(
                 id: winID,
-                verdict: info.verdict,
-                hasLoginButton: info.loginButton != nil
+                verdict: result.snapshot.verdict,
+                hasLoginButton: result.snapshot.loginButton != nil
             ))
         }
         return candidates
     }
 
     fileprivate func logFinalPageState() {
-        guard let readState, readState != .ready else { return }
-        let line = "final=\(readState.rawValue) polls=\(polls) changes=\(stateChanges)"
-        Logger(subsystem: "com.local.WeComLoginHelper", category: "ConfirmPage").notice("\(line, privacy: .public)")
+        if let readState, readState != .ready {
+            let line = "final=\(readState.rawValue) polls=\(polls) changes=\(stateChanges)"
+            Logger(subsystem: "com.local.WeComLoginHelper", category: "ConfirmPage").notice("\(line, privacy: .public)")
+        }
+        if let summary = confirmTimingSummary {
+            Logger(subsystem: "com.local.WeComLoginHelper", category: "ConfirmPage").notice("\(summary, privacy: .public)")
+        }
     }
 
     public func pressConfirmButton(windowID: String) -> Bool {
@@ -793,7 +881,7 @@ public final class LiveWeComBackend: WeComFlowBackend {
     }
 
     public func waitForConfirmCompletion(windowID: String) -> ConfirmCompletionResult {
-        guard let entry = windowMap[windowID] else { return .timedOut }
+        guard var entry = windowMap[windowID] else { return .timedOut }
         let win = entry.window
         usleep(50_000)
 
@@ -808,12 +896,49 @@ public final class LiveWeComBackend: WeComFlowBackend {
             var role: CFTypeRef?
             let status = AXUIElementCopyAttributeValue(win, kAXRoleAttribute as CFString, &role)
             if WeComDriver.windowWasDestroyed(status) { return .completed }
-            guard status == .success,
-                  let info = WeComDriver.inspectConfirmWindow(win, policy: options.confirmPagePolicy) else {
+            guard status == .success else {
                 let interval: TimeInterval = ProcessInfo.processInfo.systemUptime - started < 0.8 ? 0.08 : 0.15
                 Thread.sleep(forTimeInterval: interval)
                 continue
             }
+            var cachedWeb = entry.webArea
+            var lookupDur: Duration = .zero
+            var walkDur: Duration = .zero
+            let readResult = WeComDriver.readWithCachedWebArea(
+                cached: &cachedWeb,
+                validateOwnership: { web in
+                    WeComDriver.isOwnedByMainWindow(web, mainWin: win)
+                },
+                readSnapshot: { web in
+                    let t0 = ContinuousClock.now
+                    defer { walkDur += t0.duration(to: .now) }
+                    return WeComDriver.readConfirmWebSnapshot(from: web, policy: options.confirmPagePolicy)
+                },
+                findWebArea: {
+                    let t0 = ContinuousClock.now
+                    defer { lookupDur += t0.duration(to: .now) }
+                    return WeComDriver.findConfirmWebArea(in: win)
+                }
+            )
+            confirmStats.webAreaLookupDuration += lookupDur
+            confirmStats.webContentWalkDuration += walkDur
+            confirmStats.waitEnded = .now
+            guard let result = readResult else {
+                entry.webArea = nil
+                windowMap[windowID] = entry
+                let interval: TimeInterval = ProcessInfo.processInfo.systemUptime - started < 0.8 ? 0.08 : 0.15
+                Thread.sleep(forTimeInterval: interval)
+                continue
+            }
+            switch result.outcome {
+            case .cacheHit: confirmStats.cacheHits += 1
+            case .cacheMiss: confirmStats.cacheMisses += 1
+            case .cacheInvalidated: confirmStats.cacheInvalidations += 1
+            }
+            entry.webArea = result.webArea
+            windowMap[windowID] = entry
+
+            let info = result.snapshot
             if case .errorPage(let msg) = info.verdict {
                 return .failed(msg)
             }
@@ -1118,10 +1243,34 @@ public enum WeComDriver {
         return (main.pid, main.element)
     }
 
-    public static func inspectConfirmWindow(
-        _ window: AXUIElement,
-        policy: ConfirmPagePolicy = ConfirmPagePolicy()
-    ) -> (verdict: ConfirmPageVerdict, loginButton: AXUIElement?, closeButton: AXUIElement?, snapshot: ConfirmPageSnapshot)? {
+    package enum WebAreaCacheOutcome: Equatable {
+        case cacheHit
+        case cacheMiss
+        case cacheInvalidated
+    }
+
+    package static func readWithCachedWebArea<WebArea, Snapshot>(
+        cached: inout WebArea?,
+        validateOwnership: (WebArea) -> Bool,
+        readSnapshot: (WebArea) -> Snapshot?,
+        findWebArea: () -> WebArea?
+    ) -> (webArea: WebArea, snapshot: Snapshot, outcome: WebAreaCacheOutcome)? {
+        var invalidated = false
+        if let existing = cached {
+            if validateOwnership(existing), let snapshot = readSnapshot(existing) {
+                return (existing, snapshot, .cacheHit)
+            }
+            cached = nil
+            invalidated = true
+        }
+        guard let found = findWebArea(), let snapshot = readSnapshot(found) else {
+            return nil
+        }
+        cached = found
+        return (found, snapshot, invalidated ? .cacheInvalidated : .cacheMiss)
+    }
+
+    static func findConfirmWebArea(in window: AXUIElement) -> AXUIElement? {
         var webArea: AXUIElement?
         var scrollAreas: [AXUIElement] = []
         AXHelper.walk(window, maxDepth: 18, maxNodes: 800) { el in
@@ -1144,11 +1293,37 @@ public enum WeComDriver {
                 }
             }
         }
-        guard let web = webArea else { return nil }
+        return webArea
+    }
 
-        let url = AXHelper.stringAttribute(web, "AXURL")
+    static func findCloseButton(in window: AXUIElement) -> AXUIElement? {
+        AXHelper.attribute(window, kAXCloseButtonAttribute)
+            .flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+    }
+
+    static func readConfirmWebSnapshot(
+        from web: AXUIElement,
+        policy: ConfirmPagePolicy = ConfirmPagePolicy()
+    ) -> (verdict: ConfirmPageVerdict, loginButton: AXUIElement?, snapshot: ConfirmPageSnapshot)? {
+        var urlRef: CFTypeRef?
+        let urlStatus = AXUIElementCopyAttributeValue(web, "AXURL" as CFString, &urlRef)
+        if urlStatus == .invalidUIElement || urlStatus == .cannotComplete {
+            return nil
+        }
+        let url: String = {
+            guard urlStatus == .success, let raw = urlRef else { return "" }
+            if let str = raw as? String { return str }
+            if let u = raw as? URL { return u.absoluteString }
+            if let num = raw as? NSNumber { return num.stringValue }
+            return ""
+        }()
         let desc = AXHelper.stringAttribute(web, kAXDescriptionAttribute)
-        let isLoaded = AXHelper.boolAttribute(web, "AXLoaded")
+        var loadedRef: CFTypeRef?
+        let loadedStatus = AXUIElementCopyAttributeValue(web, "AXLoaded" as CFString, &loadedRef)
+        if loadedStatus == .invalidUIElement || loadedStatus == .cannotComplete {
+            return nil
+        }
+        let isLoaded = (loadedStatus == .success) ? ((loadedRef as? Bool) ?? false) : false
 
         var staticTexts: [String] = []
         var buttonTitles: [String] = []
@@ -1168,9 +1343,6 @@ public enum WeComDriver {
             }
         }
 
-        let closeButton = AXHelper.attribute(window, kAXCloseButtonAttribute)
-            .flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
-
         let snapshot = ConfirmPageSnapshot(
             url: url,
             webAreaDescription: desc,
@@ -1178,7 +1350,16 @@ public enum WeComDriver {
             staticTexts: staticTexts,
             buttonTitles: buttonTitles
         )
-        return (ConfirmPageParser.evaluate(snapshot, policy: policy), loginButton, closeButton, snapshot)
+        return (ConfirmPageParser.evaluate(snapshot, policy: policy), loginButton, snapshot)
+    }
+
+    public static func inspectConfirmWindow(
+        _ window: AXUIElement,
+        policy: ConfirmPagePolicy = ConfirmPagePolicy()
+    ) -> (verdict: ConfirmPageVerdict, loginButton: AXUIElement?, closeButton: AXUIElement?, snapshot: ConfirmPageSnapshot)? {
+        guard let web = findConfirmWebArea(in: window),
+              let info = readConfirmWebSnapshot(from: web, policy: policy) else { return nil }
+        return (info.verdict, info.loginButton, findCloseButton(in: window), info.snapshot)
     }
 
     public static func findOpenConfirmWindow(
@@ -1677,17 +1858,25 @@ public enum WeComDriver {
         return max(0, remaining / .seconds(1))
     }
 
-    static func waitForComposeInputArea(in mainWin: AXUIElement, missingSince: ContinuousClock.Instant?, path: inout [Int]?) -> AXUIElement? {
-        if let immediate = findComposeInputArea(in: mainWin, path: &path) { return immediate }
-        var brief: AXUIElement?
-        let grace = composeGrace(since: missingSince)
-        if grace > 0, waitUntil(timeout: grace, interval: 0.06, condition: {
-            brief = findComposeInputArea(in: mainWin, path: &path)
+    package static func waitForComposeInputArea<Element>(
+        find: () -> Element?,
+        grace: TimeInterval,
+        interval: TimeInterval = 0.06
+    ) -> Element? {
+        if let immediate = find() { return immediate }
+        var brief: Element?
+        if grace > 0, waitUntil(timeout: grace, interval: interval, waitFirst: true, condition: {
+            brief = find()
             return brief != nil
         }) {
             return brief
         }
         return nil
+    }
+
+    static func waitForComposeInputArea(in mainWin: AXUIElement, missingSince: ContinuousClock.Instant?, path: inout [Int]?) -> AXUIElement? {
+        let grace = composeGrace(since: missingSince)
+        return waitForComposeInputArea(find: { findComposeInputArea(in: mainWin, path: &path) }, grace: grace)
     }
 
     // The header can arrive before both the editor and the app-chat menu. Only retry a missing control.
@@ -1696,7 +1885,7 @@ public enum WeComDriver {
     ) -> MenuModeToggleMatch<Element> {
         var match = find()
         if match == .notFound {
-            _ = waitUntil(timeout: 0.65, interval: 0.08) {
+            _ = waitUntil(timeout: 0.65, interval: 0.08, waitFirst: true) {
                 if stop() { return true }
                 match = find()
                 return match != .notFound
@@ -1837,6 +2026,19 @@ public enum WeComDriver {
             if let previousCount, found.count > previousCount { break }
         }
         return found
+    }
+
+    package static func readMessageRows<Table, Row>(
+        cachedTable: inout Table?,
+        relocate: () -> Table?,
+        fetchRows: (Table) -> [Row]?
+    ) -> [Row]? {
+        if let table = cachedTable, let rows = fetchRows(table) {
+            return rows
+        }
+        cachedTable = relocate()
+        guard let freshTable = cachedTable else { return nil }
+        return fetchRows(freshTable)
     }
 
     static func matchingMessageLinks(url: String, inTable msgTable: AXUIElement, exceeding previousCount: Int? = nil,
@@ -2011,11 +2213,18 @@ public enum WeComDriver {
         process.waitUntilExit()
     }
 
-    static func waitUntil(timeout: TimeInterval, interval: TimeInterval, condition: () -> Bool) -> Bool {
+    static func waitUntil(timeout: TimeInterval, interval: TimeInterval, waitFirst: Bool = false, condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
+        if waitFirst {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return false }
+            Thread.sleep(forTimeInterval: min(interval, remaining))
+        }
         while Date() < deadline {
             if condition() { return true }
-            Thread.sleep(forTimeInterval: interval)
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            Thread.sleep(forTimeInterval: min(interval, remaining))
         }
         return condition()
     }

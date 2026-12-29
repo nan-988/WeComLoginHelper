@@ -849,6 +849,7 @@ final class MockWeComBackend: WeComFlowBackend {
     var composeText = ""
     var composeHasAttachments = false
     var preExistingLinks = 0
+    var baselineReadFails = false
     var linkAppearsAfterReturn = true
     var confirmCandidates: [ConfirmWindowCandidate] = [
         ConfirmWindowCandidate(id: "win-1", verdict: .valid(systemPrompt: "OA 系统登录确认"), hasLoginButton: true)
@@ -910,7 +911,7 @@ final class MockWeComBackend: WeComFlowBackend {
         composeText = text
         try onWriteCompose?()
     }
-    func countMatchingMessageLinks(url: String) -> Int { preExistingLinks }
+    func countMatchingMessageLinks(url: String) -> Int? { baselineReadFails ? nil : preExistingLinks }
     func postReturnOnce() -> Bool {
         returnCount += 1
         guard postReturnSucceeds else {
@@ -4181,6 +4182,261 @@ runTest("updateCheckerRelaunchScriptSafety") {
     try expect(script.contains("/usr/bin/ditto"), "script must use ditto for app copy")
     try expect(script.contains("BACKUP_APP"), "script must include rollback backup")
     try expect(!script.contains("xattr"), "script must NEVER strip quarantine xattr")
+}
+
+// MARK: - Optimization Regression Tests
+
+runTest("flowEngineBaselineReadFailureAbortsBeforeWriteOrReturn") {
+    let mock = MockWeComBackend()
+    mock.preExistingLinks = 2
+    mock.baselineReadFails = true
+    var threwExpected = false
+    do {
+        _ = try WeComFlowEngine.execute(url: validTestURL, options: LoginOptions(), backend: mock)
+    } catch WeComDriverError.axActionFailed {
+        threwExpected = true
+    }
+    try expect(threwExpected, "baseline failure must throw axActionFailed")
+    try expect(mock.writeCount == 0, "must never write link when baseline read fails")
+    try expect(mock.returnCount == 0, "must never post Return when baseline read fails")
+    try expect(mock.linkPressCount == 0, "must never press historical link when baseline read fails")
+    try expect(mock.confirmPressCount == 0, "must never press confirm when baseline read fails")
+}
+
+runTest("readMessageRowsRelocatesOnStaleHandleAndDistinguishesEmpty") {
+    var cached: String? = "stale"
+    var relocates = 0
+    let recovered = WeComDriver.readMessageRows(
+        cachedTable: &cached,
+        relocate: { relocates += 1; return "fresh" },
+        fetchRows: { table in table == "fresh" ? ["r1", "r2"] : nil }
+    )
+    try expect(recovered == ["r1", "r2"] && cached == "fresh" && relocates == 1, "stale handle must relocate once and recover")
+
+    cached = nil
+    relocates = 0
+    let empty = WeComDriver.readMessageRows(
+        cachedTable: &cached,
+        relocate: { relocates += 1; return "empty-table" },
+        fetchRows: { _ -> [String]? in [] }
+    )
+    try expect(empty == [] && cached == "empty-table" && relocates == 1, "empty message list must return [] (not nil)")
+
+    cached = "stale"
+    relocates = 0
+    let failed = WeComDriver.readMessageRows(
+        cachedTable: &cached,
+        relocate: { relocates += 1; return "broken" },
+        fetchRows: { _ -> [String]? in nil }
+    )
+    try expect(failed == nil && relocates == 1, "persistent read failure must return nil")
+}
+
+runTest("waitHelpersDoNotDoublePollWithoutInterval") {
+    var composeTimestamps: [ContinuousClock.Instant] = []
+    let editor = WeComDriver.waitForComposeInputArea(
+        find: {
+            composeTimestamps.append(.now)
+            return composeTimestamps.count == 2 ? "editor" : nil
+        },
+        grace: 0.20,
+        interval: 0.06
+    )
+    try expect(editor == "editor" && composeTimestamps.count == 2, "expected editor on second poll")
+    let composeGap = composeTimestamps[0].duration(to: composeTimestamps[1])
+    try expect(composeGap >= .milliseconds(40), "waitForComposeInputArea must sleep between first and second check, got \(composeGap)")
+
+    var menuTimestamps: [ContinuousClock.Instant] = []
+    let menu: MenuModeToggleMatch<Int> = WeComDriver.waitForMenuModeToggle(
+        find: {
+            menuTimestamps.append(.now)
+            return menuTimestamps.count == 2 ? .found(42) : .notFound
+        },
+        stop: { false }
+    )
+    try expect(menu == .found(42) && menuTimestamps.count == 2, "expected toggle on second poll")
+    let menuGap = menuTimestamps[0].duration(to: menuTimestamps[1])
+    try expect(menuGap >= .milliseconds(60), "waitForMenuModeToggle must sleep between first and second check, got \(menuGap)")
+}
+
+runTest("confirmWebAreaCacheReuseAndInvalidation") {
+    var cached: String? = nil
+    var findCalls = 0
+    var validOwner: Set<String> = ["web-1", "web-2", "web-3"]
+    var readable: Set<String> = ["web-1", "web-2", "web-3"]
+    var nextFind = "web-1"
+
+    func poll() -> (webArea: String, snapshot: String, outcome: WeComDriver.WebAreaCacheOutcome)? {
+        WeComDriver.readWithCachedWebArea(
+            cached: &cached,
+            validateOwnership: { validOwner.contains($0) },
+            readSnapshot: { readable.contains($0) ? "snap-\($0)" : nil },
+            findWebArea: {
+                findCalls += 1
+                return nextFind
+            }
+        )
+    }
+
+    let r1 = poll()
+    try expect(r1?.outcome == .cacheMiss && r1?.webArea == "web-1" && findCalls == 1, "first read must miss and cache")
+
+    let r2 = poll()
+    try expect(r2?.outcome == .cacheHit && r2?.webArea == "web-1" && findCalls == 1, "second read must hit cache without re-walking")
+
+    // Ownership invalidated -> relocate to web-2
+    validOwner.remove("web-1")
+    nextFind = "web-2"
+    let r3 = poll()
+    try expect(r3?.outcome == .cacheInvalidated && r3?.webArea == "web-2" && cached == "web-2" && findCalls == 2, "lost ownership must invalidate cache and relocate")
+
+    // Snapshot read fails -> relocate to web-3
+    readable.remove("web-2")
+    nextFind = "web-3"
+    let r4 = poll()
+    try expect(r4?.outcome == .cacheInvalidated && r4?.webArea == "web-3" && cached == "web-3" && findCalls == 3, "stale snapshot read must invalidate cache and relocate")
+
+    let r5 = poll()
+    try expect(r5?.outcome == .cacheHit && r5?.webArea == "web-3" && findCalls == 3, "subsequent read must hit new cached webArea")
+}
+
+runTest("selectionRouterCropImageProducesDetachedBuffer") {
+    let w = 800, h = 600
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    )!
+    ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    let fullImage = ctx.makeImage()!
+    let fullBytes = (fullImage.dataProvider?.data).map { CFDataGetLength($0) } ?? (fullImage.bytesPerRow * fullImage.height)
+
+    let cropped = SelectionRouter.cropImage(
+        fullImage,
+        selectionInView: CGRect(x: 50, y: 60, width: 100, height: 80),
+        viewSize: CGSize(width: 800, height: 600)
+    )!
+    try expect(cropped.width == 100 && cropped.height == 80, "cropped dimensions mismatch")
+    let croppedBytes = (cropped.dataProvider?.data).map { CFDataGetLength($0) } ?? (cropped.bytesPerRow * cropped.height)
+    try expect(cropped.dataProvider !== fullImage.dataProvider, "cropped image must not share full-screen dataProvider")
+    try expect(croppedBytes < fullBytes / 8, "cropped backing buffer (\(croppedBytes)) must not retain full-screen buffer (\(fullBytes))")
+}
+
+runTest("captureHistoryStoreMemoryBudgetAndAsyncSnapshotBackfill") {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    func makeImage(width: Int, height: Int) -> CGImage {
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        return ctx.makeImage()!
+    }
+
+    let img = makeImage(width: 20, height: 20) // ~1,600 bytes
+    let store = CaptureHistoryStore(maxCount: 10, maxMemoryBytes: 10_000)
+
+    let e1 = CaptureHistoryEntry(displayID: 1, displaySize: CGSize(width: 200, height: 200), selectionRect: CGRect(x: 0, y: 0, width: 20, height: 20), annotations: [], baseCroppedImage: img, renderedImage: img)
+    let e2 = CaptureHistoryEntry(displayID: 1, displaySize: CGSize(width: 200, height: 200), selectionRect: CGRect(x: 0, y: 0, width: 20, height: 20), annotations: [], baseCroppedImage: img, renderedImage: img)
+    let e3 = CaptureHistoryEntry(displayID: 1, displaySize: CGSize(width: 200, height: 200), selectionRect: CGRect(x: 0, y: 0, width: 20, height: 20), annotations: [], baseCroppedImage: img, renderedImage: img)
+    store.record(e1, isWeComQR: false)
+    store.record(e2, isWeComQR: false)
+    store.record(e3, isWeComQR: false)
+    try expect(store.count == 3, "all 3 small entries must fit")
+    try expect(store.totalEstimatedBytes == e1.estimatedByteSize + e2.estimatedByteSize + e3.estimatedByteSize, "totalEstimatedBytes must match sum")
+
+    // Backfill snapshot that pushes total over 10,000 -> oldest entry e1 must be evicted
+    let snap = Data(repeating: 0xAB, count: 6_000)
+    try expect(store.updateScreenSnapshot(id: e3.id, data: snap), "snapshot backfill must succeed for existing entry")
+    try expect(store.entry(at: 0)?.screenSnapshotData?.count == 6_000, "backfilled snapshot must be persisted on entry")
+    try expect(store.count == 2 && store.entry(at: 1)?.id == e2.id, "oldest entry must be evicted when snapshot pushes over memory budget")
+    try expect(store.totalEstimatedBytes <= 10_000, "totalEstimatedBytes must respect budget after eviction")
+
+    // Unknown/evicted ID must return false without changing stats
+    let prevBytes = store.totalEstimatedBytes
+    try expect(!store.updateScreenSnapshot(id: e1.id, data: Data(repeating: 1, count: 100)), "evicted entry update must return false")
+    try expect(store.totalEstimatedBytes == prevBytes, "failed backfill must not alter totalEstimatedBytes")
+
+    // Single entry exceeding maxMemoryBytes must still be retained
+    let huge = CaptureHistoryEntry(displayID: 1, displaySize: CGSize(width: 200, height: 200), selectionRect: CGRect(x: 0, y: 0, width: 20, height: 20), annotations: [], baseCroppedImage: img, renderedImage: img, screenSnapshotData: Data(repeating: 0xFF, count: 20_000))
+    store.record(huge, isWeComQR: false)
+    try expect(store.count == 1 && store.entry(at: 0)?.id == huge.id, "must always retain at least newest 1 entry")
+}
+
+runTest("annotationOverlayCacheCachesAndInvalidates") {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let baseCtx = CGContext(
+        data: nil,
+        width: 200,
+        height: 200,
+        bitsPerComponent: 8,
+        bytesPerRow: 200 * 4,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    )!
+    baseCtx.setFillColor(CGColor(red: 0.9, green: 0.9, blue: 0.9, alpha: 1.0))
+    baseCtx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+    let baseImg = baseCtx.makeImage()!
+
+    let cache = AnnotationOverlayCache()
+    let items: [AnnotationItem] = [
+        AnnotationItem(kind: .mosaic(rect: CGRect(x: 10, y: 10, width: 60, height: 40), blockSize: 10), color: .red, lineWidth: 1),
+        AnnotationItem(kind: .rectangle(rect: CGRect(x: 20, y: 20, width: 80, height: 50)), color: .blue, lineWidth: 3)
+    ]
+    let outCtx = CGContext(
+        data: nil,
+        width: 200,
+        height: 200,
+        bitsPerComponent: 8,
+        bytesPerRow: 200 * 4,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    )!
+    // Draw twice (miss then hit) and once after invalidate
+    AnnotationRenderer.drawInOverlay(context: outCtx, items: items, draftItem: nil, selectedID: nil, baseScreenImage: baseImg, viewSize: CGSize(width: 200, height: 200), clipRect: CGRect(x: 0, y: 0, width: 200, height: 200), committedCache: cache, backingScale: 1.0)
+    AnnotationRenderer.drawInOverlay(context: outCtx, items: items, draftItem: nil, selectedID: nil, baseScreenImage: baseImg, viewSize: CGSize(width: 200, height: 200), clipRect: CGRect(x: 0, y: 0, width: 200, height: 200), committedCache: cache, backingScale: 1.0)
+    cache.invalidate()
+    AnnotationRenderer.drawInOverlay(context: outCtx, items: items, draftItem: nil, selectedID: nil, baseScreenImage: baseImg, viewSize: CGSize(width: 200, height: 200), clipRect: CGRect(x: 0, y: 0, width: 200, height: 200), committedCache: cache, backingScale: 1.0)
+    try expect(outCtx.makeImage() != nil, "overlay cache rendering must produce valid image")
+}
+
+runTest("updateCheckerStreamingSHA256Verification") {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("WeComSHA256Test-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    // > 1.2 MB multi-chunk payload
+    var payload = Data(count: 1_250_000)
+    payload.withUnsafeMutableBytes { buf in
+        for i in 0..<buf.count {
+            buf[i] = UInt8((i * 31 + 17) & 0xFF)
+        }
+    }
+    let fileURL = tmpDir.appendingPathComponent("payload.bin")
+    try payload.write(to: fileURL)
+
+    let expected = UpdateChecker.sha256Hex(of: payload)
+    let streamed = try UpdateChecker.sha256Hex(ofFileAt: fileURL, chunkSize: 65_536)
+    try expect(streamed == expected, "streaming SHA-256 mismatch: \(streamed) != \(expected)")
+    try expect(try UpdateChecker.verifySHA256(fileURL: fileURL, expectedHex: expected.uppercased(), chunkSize: 65_536), "uppercase streaming SHA-256 verify must pass")
+    try expect(try !UpdateChecker.verifySHA256(fileURL: fileURL, expectedHex: String(repeating: "0", count: 64), chunkSize: 65_536), "wrong digest must fail streaming verify")
+    try expect(try !UpdateChecker.verifySHA256(fileURL: fileURL, expectedHex: "invalid", chunkSize: 65_536), "malformed hex must fail streaming verify")
+
+    let emptyURL = tmpDir.appendingPathComponent("empty.bin")
+    try Data().write(to: emptyURL)
+    let emptyExpected = UpdateChecker.sha256Hex(of: Data())
+    try expect(try UpdateChecker.sha256Hex(ofFileAt: emptyURL, chunkSize: 4096) == emptyExpected, "empty file streaming SHA-256 mismatch")
 }
 
 print("Summary: \(passed) passed, \(failed) failed")

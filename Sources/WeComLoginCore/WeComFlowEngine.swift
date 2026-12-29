@@ -216,13 +216,14 @@ public protocol WeComFlowBackend: AnyObject {
     func inspectComposeBoxIfVisible() -> (text: String, hasAttachments: Bool)?
     func ensureComposeInputReady() throws -> (text: String, hasAttachments: Bool)
     func writeComposeTextAndVerify(_ text: String, expectedChat: String) throws
-    func countMatchingMessageLinks(url: String) -> Int
+    func countMatchingMessageLinks(url: String) -> Int?
     func postReturnOnce() -> Bool
     func hasNewMatchingMessageLink(url: String, previousCount: Int) -> Bool
     func logMessageNotDetectedDiagnostics(expectedURL: String, preSendCount: Int)
     func pressNewMessageLink(url: String, previousCount: Int) throws
     func pollNewConfirmWindows() -> [ConfirmWindowCandidate]
     var confirmWaitDetail: String? { get }
+    var confirmTimingSummary: String? { get }
     func pressConfirmButton(windowID: String) -> Bool
     func waitForConfirmCompletion(windowID: String) -> ConfirmCompletionResult
     func closeConfirmWindow(windowID: String) -> Bool
@@ -235,6 +236,7 @@ public protocol WeComFlowBackend: AnyObject {
 
 public extension WeComFlowBackend {
     var confirmWaitDetail: String? { nil }
+    var confirmTimingSummary: String? { nil }
     func logMessageNotDetectedDiagnostics(expectedURL: String, preSendCount: Int) {}
     func takeoverReason() -> UserTakeoverReason? { nil }
     func markUserTakeover(_ reason: UserTakeoverReason) {}
@@ -276,6 +278,9 @@ public enum WeComFlowEngine {
             timings.append("total=\((stageStart - started) / 1_000_000)")
             let spaceText = spaceObserver.map { String($0.stop()) } ?? "unobserved"
             timings.append("spaceChanges=\(spaceText)")
+            if let confirmSummary = backend.confirmTimingSummary, !confirmSummary.isEmpty {
+                timings.append(confirmSummary)
+            }
             onTiming?(timings.joined(separator: " "))
         }
         let before = FocusGuard.capture()
@@ -424,7 +429,10 @@ public enum WeComFlowEngine {
 
         advance(to: "baseline")
         try ensureNoTakeover(stage: "读取消息基线前")
-        let preSendCount = backend.countMatchingMessageLinks(url: url)
+        guard let preSendCount = backend.countMatchingMessageLinks(url: url) else {
+            try ensureNoTakeover(stage: "读取消息基线")
+            throw WeComDriverError.axActionFailed("无法读取目标会话消息列表基线，已中止发送")
+        }
         advance(to: "send")
         try ensureNoTakeover(stage: "写入链接前")
         do {

@@ -46,6 +46,7 @@ public enum WeComInspector {
         var result: [WeComWindowInfo] = []
         for proc in runningWeComPIDs() {
             let axApp = AXUIElementCreateApplication(proc.pid)
+            AXHelper.setMessagingTimeout(0.8, on: axApp)
             let windows = (AXHelper.attribute(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
             for (idx, w) in windows.enumerated() {
                 let title = URLValidator.redactSensitive(AXHelper.stringAttribute(w, kAXTitleAttribute))

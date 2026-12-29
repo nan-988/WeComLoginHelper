@@ -429,7 +429,7 @@ public enum AnnotationRenderer {
         }
 
         if items.isEmpty {
-            return cropped
+            return SelectionRouter.detachCopy(of: cropped) ?? cropped
         }
 
         let pixelW = Int(cropRect.width)
@@ -471,15 +471,30 @@ public enum AnnotationRenderer {
         selectedID: UUID?,
         baseScreenImage: CGImage,
         viewSize: CGSize,
-        clipRect: CGRect
+        clipRect: CGRect,
+        sourceRectInView: CGRect? = nil,
+        committedCache: AnnotationOverlayCache? = nil,
+        backingScale: CGFloat = 2.0
     ) {
         context.saveGState()
         context.clip(to: clipRect)
-        for item in items {
-            drawItem(item, in: context, baseImage: baseScreenImage, viewSize: viewSize)
+        if let committedCache {
+            committedCache.drawCommitted(
+                items: items,
+                baseImage: baseScreenImage,
+                viewSize: viewSize,
+                selectionRect: clipRect,
+                scale: backingScale,
+                in: context,
+                sourceRectInView: sourceRectInView
+            )
+        } else {
+            for item in items {
+                drawSingleItem(item, in: context, baseImage: baseScreenImage, viewSize: viewSize, sourceRectInView: sourceRectInView)
+            }
         }
         if let draftItem {
-            drawItem(draftItem, in: context, baseImage: baseScreenImage, viewSize: viewSize)
+            drawSingleItem(draftItem, in: context, baseImage: baseScreenImage, viewSize: viewSize, sourceRectInView: sourceRectInView)
         }
         if let selectedID, let selected = items.first(where: { $0.id == selectedID }) {
             let box = selected.boundingBox().insetBy(dx: -4, dy: -4)
@@ -510,11 +525,22 @@ public enum AnnotationRenderer {
         return CGSize(width: ceil(maxWidth), height: max(lineHeight, CGFloat(max(1, lines.count)) * lineHeight))
     }
 
+    fileprivate static func drawSingleItem(
+        _ item: AnnotationItem,
+        in ctx: CGContext,
+        baseImage: CGImage,
+        viewSize: CGSize,
+        sourceRectInView: CGRect? = nil
+    ) {
+        drawItem(item, in: ctx, baseImage: baseImage, viewSize: viewSize, sourceRectInView: sourceRectInView)
+    }
+
     private static func drawItem(
         _ item: AnnotationItem,
         in ctx: CGContext,
         baseImage: CGImage,
-        viewSize: CGSize
+        viewSize: CGSize,
+        sourceRectInView: CGRect? = nil
     ) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -545,10 +571,10 @@ public enum AnnotationRenderer {
             drawStrokePath(points: points, color: item.color.withAlpha(0.38).cgColor, lineWidth: item.lineWidth, in: ctx)
 
         case .mosaic(let rect, let blockSize):
-            drawFilteredRegion(rect: rect, in: ctx, baseImage: baseImage, viewSize: viewSize, isMosaic: true, param: blockSize)
+            drawFilteredRegion(rect: rect, in: ctx, baseImage: baseImage, viewSize: viewSize, isMosaic: true, param: blockSize, sourceRectInView: sourceRectInView)
 
         case .blur(let rect, let radius):
-            drawFilteredRegion(rect: rect, in: ctx, baseImage: baseImage, viewSize: viewSize, isMosaic: false, param: radius)
+            drawFilteredRegion(rect: rect, in: ctx, baseImage: baseImage, viewSize: viewSize, isMosaic: false, param: radius, sourceRectInView: sourceRectInView)
 
         case .text(let origin, let text, let fontSize):
             drawText(text, topLeft: origin, fontSize: fontSize, color: item.color, in: ctx)
@@ -636,24 +662,26 @@ public enum AnnotationRenderer {
         baseImage: CGImage,
         viewSize: CGSize,
         isMosaic: Bool,
-        param: CGFloat
+        param: CGFloat,
+        sourceRectInView: CGRect? = nil
     ) {
         let s = rect.standardized
+        let mappingRect = sourceRectInView ?? CGRect(origin: .zero, size: viewSize)
         guard s.width >= 2, s.height >= 2,
-              viewSize.width > 0, viewSize.height > 0,
+              mappingRect.width > 0, mappingRect.height > 0,
               baseImage.width > 0, baseImage.height > 0 else {
             return
         }
 
-        let scaleX = CGFloat(baseImage.width) / viewSize.width
-        let scaleY = CGFloat(baseImage.height) / viewSize.height
+        let scaleX = CGFloat(baseImage.width) / mappingRect.width
+        let scaleY = CGFloat(baseImage.height) / mappingRect.height
         let avgScale = (scaleX + scaleY) * 0.5
 
         // CoreImage uses bottom-left origin matching AppKit view coordinates.
         let fullExtent = CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
         let targetPixelRect = CGRect(
-            x: s.minX * scaleX,
-            y: s.minY * scaleY,
+            x: (s.minX - mappingRect.minX) * scaleX,
+            y: (s.minY - mappingRect.minY) * scaleY,
             width: s.width * scaleX,
             height: s.height * scaleY
         ).integral.intersection(fullExtent)
@@ -687,8 +715,8 @@ public enum AnnotationRenderer {
 
         ctx.interpolationQuality = isMosaic ? .none : .high
         let drawRect = CGRect(
-            x: targetPixelRect.minX / scaleX,
-            y: targetPixelRect.minY / scaleY,
+            x: targetPixelRect.minX / scaleX + mappingRect.minX,
+            y: targetPixelRect.minY / scaleY + mappingRect.minY,
             width: targetPixelRect.width / scaleX,
             height: targetPixelRect.height / scaleY
         )
@@ -773,5 +801,125 @@ public enum AnnotationRenderer {
         let ty = center.y - bounds.midY
         ctx.textPosition = CGPoint(x: tx, y: ty)
         CTLineDraw(ctLine, ctx)
+    }
+}
+
+/// Offscreen cache for committed annotations (including expensive mosaic/blur CIFilter regions).
+public final class AnnotationOverlayCache {
+    private var cachedImage: CGImage?
+    private var cachedItems: [AnnotationItem] = []
+    private var cachedSelectionRect: CGRect = .zero
+    private var cachedViewSize: CGSize = .zero
+    private var cachedScale: CGFloat = 0
+    private var cachedBaseImageID: ObjectIdentifier?
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    public init() {}
+
+    public func invalidate() {
+        cachedImage = nil
+        cachedItems.removeAll()
+        cachedSelectionRect = .zero
+        cachedViewSize = .zero
+        cachedScale = 0
+        cachedBaseImageID = nil
+    }
+
+    public func drawCommitted(
+        items: [AnnotationItem],
+        baseImage: CGImage,
+        viewSize: CGSize,
+        selectionRect: CGRect,
+        scale: CGFloat,
+        in context: CGContext,
+        sourceRectInView: CGRect? = nil
+    ) {
+        guard !items.isEmpty,
+              selectionRect.width >= 1,
+              selectionRect.height >= 1,
+              viewSize.width > 0,
+              viewSize.height > 0,
+              scale > 0 else {
+            return
+        }
+
+        let baseID = ObjectIdentifier(baseImage)
+        let effectiveScale = min(max(1.0, scale), 2.0)
+        if cachedImage == nil
+            || cachedItems != items
+            || cachedSelectionRect != selectionRect
+            || cachedViewSize != viewSize
+            || cachedScale != effectiveScale
+            || cachedBaseImageID != baseID {
+            rebuild(
+                items: items,
+                baseImage: baseImage,
+                viewSize: viewSize,
+                selectionRect: selectionRect,
+                scale: effectiveScale,
+                sourceRectInView: sourceRectInView
+            )
+            cachedBaseImageID = baseID
+        }
+
+        if let img = cachedImage {
+            context.saveGState()
+            context.clip(to: selectionRect)
+            context.draw(img, in: selectionRect)
+            context.restoreGState()
+        } else {
+            context.saveGState()
+            context.clip(to: selectionRect)
+            for item in items {
+                AnnotationRenderer.drawSingleItem(
+                    item,
+                    in: context,
+                    baseImage: baseImage,
+                    viewSize: viewSize,
+                    sourceRectInView: sourceRectInView
+                )
+            }
+            context.restoreGState()
+        }
+    }
+
+    private func rebuild(
+        items: [AnnotationItem],
+        baseImage: CGImage,
+        viewSize: CGSize,
+        selectionRect: CGRect,
+        scale: CGFloat,
+        sourceRectInView: CGRect?
+    ) {
+        let pixelW = max(1, Int(ceil(selectionRect.width * scale)))
+        let pixelH = max(1, Int(ceil(selectionRect.height * scale)))
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: Self.srgbSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            cachedImage = nil
+            return
+        }
+        ctx.scaleBy(x: CGFloat(pixelW) / selectionRect.width, y: CGFloat(pixelH) / selectionRect.height)
+        ctx.translateBy(x: -selectionRect.minX, y: -selectionRect.minY)
+        for item in items {
+            AnnotationRenderer.drawSingleItem(
+                item,
+                in: ctx,
+                baseImage: baseImage,
+                viewSize: viewSize,
+                sourceRectInView: sourceRectInView
+            )
+        }
+        cachedImage = ctx.makeImage()
+        cachedItems = items
+        cachedSelectionRect = selectionRect
+        cachedViewSize = viewSize
+        cachedScale = scale
     }
 }

@@ -371,6 +371,21 @@ public enum UpdateChecker {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    public static func sha256Hex(ofFileAt fileURL: URL, chunkSize: Int = 1024 * 1024) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        let effectiveChunk = max(4096, chunkSize)
+        while true {
+            let chunk = try autoreleasepool { () -> Data? in
+                try handle.read(upToCount: effectiveChunk)
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     public static func verifySHA256(data: Data, expectedHex: String) -> Bool {
         let normalized = expectedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalized.count == 64,
@@ -378,6 +393,15 @@ public enum UpdateChecker {
             return false
         }
         return sha256Hex(of: data) == normalized
+    }
+
+    public static func verifySHA256(fileURL: URL, expectedHex: String, chunkSize: Int = 1024 * 1024) throws -> Bool {
+        let normalized = expectedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.count == 64,
+              normalized.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+            return false
+        }
+        return try sha256Hex(ofFileAt: fileURL, chunkSize: chunkSize) == normalized
     }
 
     public static func shellSingleQuote(_ raw: String) -> String {

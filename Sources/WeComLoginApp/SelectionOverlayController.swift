@@ -225,11 +225,21 @@ private final class SelectionChromeView: NSView {
     var backingScaleFactor: CGFloat = 2.0
     var showColorAsHex: Bool = true
     var sampledColor: SampledRGBAColor?
-    var baseImage: CGImage?
+    var baseImage: CGImage? {
+        didSet {
+            if oldValue !== baseImage { annotationCache.invalidate() }
+        }
+    }
+    var croppedFallbackImage: CGImage? {
+        didSet {
+            if oldValue !== croppedFallbackImage { annotationCache.invalidate() }
+        }
+    }
     var annotations: [AnnotationItem] = []
     var draftAnnotation: AnnotationItem?
     var selectedAnnotationID: UUID?
     var historyBadgeText: String?
+    let annotationCache = AnnotationOverlayCache()
 
     override var isOpaque: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -258,8 +268,17 @@ private final class SelectionChromeView: NSView {
         }
 
         if hasSelection {
-            // Render annotations clipped to the selection region
-            if let img = baseImage, (!annotations.isEmpty || draftAnnotation != nil || selectedAnnotationID != nil) {
+            if let fallback = croppedFallbackImage {
+                ctx.saveGState()
+                ctx.interpolationQuality = .high
+                ctx.draw(fallback, in: selectionRect)
+                ctx.restoreGState()
+            }
+
+            // Render annotations clipped to the selection region (committed annotations cached offscreen)
+            let annotationSource = croppedFallbackImage ?? baseImage
+            let sourceRectInView: CGRect? = (croppedFallbackImage != nil) ? selectionRect : nil
+            if let img = annotationSource, (!annotations.isEmpty || draftAnnotation != nil || selectedAnnotationID != nil) {
                 AnnotationRenderer.drawInOverlay(
                     context: ctx,
                     items: annotations,
@@ -267,7 +286,10 @@ private final class SelectionChromeView: NSView {
                     selectedID: selectedAnnotationID,
                     baseScreenImage: img,
                     viewSize: bounds.size,
-                    clipRect: selectionRect
+                    clipRect: selectionRect,
+                    sourceRectInView: sourceRectInView,
+                    committedCache: annotationCache,
+                    backingScale: backingScaleFactor
                 )
             }
 
@@ -280,8 +302,8 @@ private final class SelectionChromeView: NSView {
             border.lineWidth = 1.5
             border.stroke()
 
-            // 8 resize handle squares
-            if selectionRect.width >= 16 && selectionRect.height >= 16 {
+            // 8 resize handle squares (hidden when viewing cropped-only history fallback)
+            if croppedFallbackImage == nil, selectionRect.width >= 16 && selectionRect.height >= 16 {
                 for handle in SelectionResizeHandle.allCases {
                     let pt = SelectionGeometry.handlePoint(handle, in: selectionRect)
                     let hr = NSRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)
@@ -485,6 +507,10 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
     private var currentBaseCroppedImage: CGImage?
     private var currentRoute: SelectionActionRoute = .normalImage
     private var classificationToken = UUID()
+    private let classificationQueue = DispatchQueue(label: "com.local.WeComLoginHelper.qrClassify", qos: .userInitiated)
+    private var isClassifying = false
+    private var pendingClassification: (image: CGImage, token: UUID, triggerSource: SelectionTriggerSource, allowedHosts: Set<String>, autoEnabled: Bool)?
+    private var arrowClassifyWorkItem: DispatchWorkItem?
     private var isToolbarVisible = false
 
     // Annotations
@@ -507,6 +533,7 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
 
     // History replay
     private var historyIndex: Int = -1 // -1 = live capture
+    private var isHistoryCroppedOnly = false
     private var toolbarView: OverlayToolbarView?
 
     init(
@@ -654,9 +681,16 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         chromeView.hoverSnapRect = nil
     }
 
+    private func invalidatePendingClassification() {
+        classificationToken = UUID()
+        arrowClassifyWorkItem?.cancel()
+        arrowClassifyWorkItem = nil
+        pendingClassification = nil
+    }
+
     func clearSelection() {
         cancelTextEditing()
-        classificationToken = UUID()
+        invalidatePendingClassification()
         chromeView.pointer = nil
         chromeView.hoverSnapRect = nil
         selectionRect = .zero
@@ -665,6 +699,7 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         activeTool = nil
         annotationDoc.reset(items: [])
         draftAnnotation = nil
+        chromeView.annotationCache.invalidate()
         syncAnnotationsToChrome()
         hideToolbar()
         isToolbarVisible = false
@@ -673,7 +708,8 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
     func cleanup() {
         cancelTextEditing()
         axSnapper?.cancelPending()
-        classificationToken = UUID()
+        chromeView.annotationCache.invalidate()
+        invalidatePendingClassification()
     }
 
     // MARK: - Mouse Events
@@ -702,9 +738,11 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         }
 
         // 1. Check 8 resize handles on existing selection
-        if selectionRect.width >= 16,
+        if !isHistoryCroppedOnly,
+           selectionRect.width >= 16,
            selectionRect.height >= 16,
            let handle = SelectionGeometry.hitTestHandle(at: pt, in: selectionRect) {
+            invalidatePendingClassification()
             activeResizeHandle = handle
             resizeInitialRect = selectionRect
             lastTriggerSource = .editedSelection
@@ -753,6 +791,8 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
                 refreshToolbarState()
             }
 
+            if isHistoryCroppedOnly { return }
+            invalidatePendingClassification()
             movingStartPoint = pt
             movingInitialRect = selectionRect
             lastTriggerSource = .editedSelection
@@ -762,6 +802,8 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         }
 
         // 3. Start a new selection (either clicking smart-snap window or dragging custom rect)
+        if isHistoryCroppedOnly { return }
+        invalidatePendingClassification()
         hideToolbar()
         isDraggingNewSelection = true
         dragStartPoint = pt
@@ -773,6 +815,7 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         syncAnnotationsToChrome()
         selectionRect = NSRect(origin: pt, size: .zero)
         currentBaseCroppedImage = nil
+        currentRoute = .normalImage
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -924,6 +967,16 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         }
         // Snipaste right-click logic: clear selection first; second right-click cancels.
         if selectionRect.width > 0 || selectionRect.height > 0 {
+            if isHistoryCroppedOnly {
+                historyIndex = -1
+                isHistoryCroppedOnly = false
+                activeScreenImage = liveScreenImage
+                layer?.contents = liveScreenImage
+                layer?.backgroundColor = nil
+                chromeView.croppedFallbackImage = nil
+                chromeView.baseImage = liveScreenImage
+                chromeView.historyBadgeText = nil
+            }
             clearSelection()
             showPointer(at: convert(event.locationInWindow, from: nil))
         } else {
@@ -971,11 +1024,12 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         }
 
         // Arrow keys nudge selection (1px or 10px with Shift)
-        if let (dx, dy) = arrowDelta(for: event.keyCode) {
+        if !isHistoryCroppedOnly, let (dx, dy) = arrowDelta(for: event.keyCode) {
             let step: CGFloat = mods.contains(.shift) ? 10 : 1
             selectionRect = SelectionGeometry.nudgedRect(selectionRect, dx: dx * step, dy: dy * step, bounds: bounds)
             lastTriggerSource = .editedSelection
-            finalizeSelectionAndClassify(triggerSource: .editedSelection)
+            toolbarView?.layoutRelative(to: selectionRect, in: bounds)
+            finalizeSelectionAndClassify(triggerSource: .editedSelection, debounceInterval: 0.1)
             return true
         }
 
@@ -1054,8 +1108,14 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
 
     // MARK: - Classification & Output
 
-    private func finalizeSelectionAndClassify(triggerSource: SelectionTriggerSource) {
+    private func finalizeSelectionAndClassify(triggerSource: SelectionTriggerSource, debounceInterval: TimeInterval = 0) {
         lastTriggerSource = triggerSource
+        if isHistoryCroppedOnly {
+            currentBaseCroppedImage = activeScreenImage
+            currentRoute = .normalImage
+            showToolbar(for: .normalImage)
+            return
+        }
         guard let cropped = SelectionRouter.cropImage(
             activeScreenImage,
             selectionInView: selectionRect,
@@ -1066,8 +1126,8 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         }
 
         currentBaseCroppedImage = cropped
-        let token = UUID()
-        classificationToken = token
+        invalidatePendingClassification()
+        let token = classificationToken
         let allowed = allowedHosts
         let autoEnabled = autoLoginOnQR
 
@@ -1095,13 +1155,58 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
             break
         }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let route = SelectionRouter.classify(cgImage: cropped, allowedHosts: allowed)
+        let enqueue: () -> Void = { [weak self] in
+            guard let self,
+                  self.classificationToken == token,
+                  !self.isDraggingNewSelection,
+                  self.activeResizeHandle == nil,
+                  self.movingStartPoint == nil,
+                  self.selectionRect.width >= 16,
+                  self.selectionRect.height >= 16 else {
+                return
+            }
+            self.pendingClassification = (
+                image: cropped,
+                token: token,
+                triggerSource: triggerSource,
+                allowedHosts: allowed,
+                autoEnabled: autoEnabled
+            )
+            self.drainClassificationQueue()
+        }
+
+        if debounceInterval > 0 {
+            let workItem = DispatchWorkItem(block: enqueue)
+            arrowClassifyWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + debounceInterval, execute: workItem)
+        } else {
+            enqueue()
+        }
+    }
+
+    private func drainClassificationQueue() {
+        guard !isClassifying, let job = pendingClassification else { return }
+        pendingClassification = nil
+        isClassifying = true
+
+        classificationQueue.async { [weak self] in
+            let route = SelectionRouter.classify(cgImage: job.image, allowedHosts: job.allowedHosts)
             DispatchQueue.main.async {
-                guard let self, self.classificationToken == token else { return }
+                guard let self else { return }
+                self.isClassifying = false
+                self.drainClassificationQueue()
+
+                guard self.classificationToken == job.token,
+                      !self.isDraggingNewSelection,
+                      self.activeResizeHandle == nil,
+                      self.movingStartPoint == nil,
+                      self.selectionRect.width >= 16,
+                      self.selectionRect.height >= 16 else {
+                    return
+                }
                 self.currentRoute = route
 
-                if SelectionRouter.shouldAutoLoginOnQR(route: route, autoLoginEnabled: autoEnabled, source: triggerSource),
+                if SelectionRouter.shouldAutoLoginOnQR(route: route, autoLoginEnabled: job.autoEnabled, source: job.triggerSource),
                    case .weComLogin(let url, _) = route {
                     self.onAction(.weComLogin(url: url))
                     return
@@ -1123,17 +1228,24 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         if isEditingText {
             commitTextEditing()
         }
-        guard let baseCropped = currentBaseCroppedImage ?? SelectionRouter.cropImage(
+        guard let baseCropped = currentBaseCroppedImage ?? (isHistoryCroppedOnly ? activeScreenImage : SelectionRouter.cropImage(
             activeScreenImage,
             selectionInView: selectionRect,
             viewSize: bounds.size
-        ) else {
+        )) else {
             return
         }
 
         let composite: CGImage
-        if kind == .ocr {
+        if kind == .ocr || annotationDoc.items.isEmpty {
             composite = baseCropped
+        } else if isHistoryCroppedOnly {
+            composite = AnnotationRenderer.renderComposite(
+                baseImage: baseCropped,
+                selectionInView: CGRect(origin: .zero, size: selectionRect.size),
+                viewSize: selectionRect.size,
+                items: annotationDoc.items.map { $0.translated(dx: -selectionRect.minX, dy: -selectionRect.minY) }
+            ) ?? baseCropped
         } else {
             composite = AnnotationRenderer.renderComposite(
                 baseImage: activeScreenImage,
@@ -1157,12 +1269,24 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         case .quickSave:
             onAction(.quickSave(image: composite, historyEntry: historyEntry))
         }
+
+        // Encode full-screen JPEG snapshot asynchronously AFTER recording history entry (zero wait on export).
+        if let entry = historyEntry, historyIndex == -1, let store = historyStore {
+            let imageToEncode = activeScreenImage
+            let entryID = entry.id
+            DispatchQueue.global(qos: .utility).async {
+                guard let jpegData = Self.encodeSnapshotJPEG(imageToEncode) else { return }
+                DispatchQueue.main.async {
+                    store.updateScreenSnapshot(id: entryID, data: jpegData)
+                }
+            }
+        }
     }
 
     private func buildHistoryEntryIfAllowed(baseCropped: CGImage, rendered: CGImage) -> CaptureHistoryEntry? {
         // Hard privacy rule: only plain .normalImage captures may enter in-memory history.
         guard currentRoute == .normalImage else { return nil }
-        let snapshotData: Data? = (historyIndex == -1) ? Self.encodeSnapshotJPEG(activeScreenImage) : nil
+        let inheritedSnapshot: Data? = (historyIndex >= 0) ? historyStore?.entry(at: historyIndex)?.screenSnapshotData : nil
         return CaptureHistoryEntry(
             displayID: display.displayID,
             displaySize: bounds.size,
@@ -1170,11 +1294,11 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
             annotations: annotationDoc.items,
             baseCroppedImage: baseCropped,
             renderedImage: rendered,
-            screenSnapshotData: snapshotData
+            screenSnapshotData: inheritedSnapshot
         )
     }
 
-    private static func encodeSnapshotJPEG(_ image: CGImage) -> Data? {
+    private nonisolated static func encodeSnapshotJPEG(_ image: CGImage) -> Data? {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
             return nil
@@ -1194,9 +1318,13 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         if nextIndex >= store.count { return false }
 
         historyIndex = nextIndex
+        chromeView.annotationCache.invalidate()
         if historyIndex == -1 {
+            isHistoryCroppedOnly = false
             activeScreenImage = liveScreenImage
             layer?.contents = activeScreenImage
+            layer?.backgroundColor = nil
+            chromeView.croppedFallbackImage = nil
             chromeView.baseImage = activeScreenImage
             chromeView.historyBadgeText = nil
             clearSelection()
@@ -1205,25 +1333,45 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         }
 
         guard let entry = store.entry(at: historyIndex) else { return false }
+        let clampedRect = entry.selectionRect.intersection(bounds)
+        let targetRect = (clampedRect.width >= 16 && clampedRect.height >= 16) ? clampedRect : entry.selectionRect
+
         if let data = entry.screenSnapshotData,
            let src = CGImageSourceCreateWithData(data as CFData, nil),
            let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            isHistoryCroppedOnly = false
             activeScreenImage = decoded
+            layer?.contents = decoded
+            layer?.backgroundColor = nil
+            chromeView.croppedFallbackImage = nil
+            chromeView.baseImage = decoded
+            chromeView.pointer = nil
+            chromeView.hoverSnapRect = nil
+            chromeView.historyBadgeText = "历史 \(historyIndex + 1)/\(store.count)  ·  , / . 切换"
+            selectionRect = targetRect
+            annotationDoc.reset(items: entry.annotations)
+            draftAnnotation = nil
+            syncAnnotationsToChrome()
+            finalizeSelectionAndClassify(triggerSource: .historyReplay)
         } else {
-            activeScreenImage = liveScreenImage
+            // Never fall back to liveScreenImage when a history entry lacks a full-screen snapshot.
+            isHistoryCroppedOnly = true
+            activeScreenImage = entry.baseCroppedImage
+            currentBaseCroppedImage = entry.baseCroppedImage
+            layer?.contents = nil
+            layer?.backgroundColor = NSColor(white: 0.08, alpha: 1.0).cgColor
+            chromeView.croppedFallbackImage = entry.baseCroppedImage
+            chromeView.baseImage = entry.baseCroppedImage
+            chromeView.pointer = nil
+            chromeView.hoverSnapRect = nil
+            chromeView.historyBadgeText = "历史 \(historyIndex + 1)/\(store.count)（仅选区） ·  , / . 切换"
+            selectionRect = targetRect
+            annotationDoc.reset(items: entry.annotations)
+            draftAnnotation = nil
+            syncAnnotationsToChrome()
+            currentRoute = .normalImage
+            showToolbar(for: .normalImage)
         }
-        layer?.contents = activeScreenImage
-        chromeView.baseImage = activeScreenImage
-        chromeView.pointer = nil
-        chromeView.hoverSnapRect = nil
-        chromeView.historyBadgeText = "历史 \(historyIndex + 1)/\(store.count)  ·  , / . 切换"
-
-        let clampedRect = entry.selectionRect.intersection(bounds)
-        selectionRect = (clampedRect.width >= 16 && clampedRect.height >= 16) ? clampedRect : entry.selectionRect
-        annotationDoc.reset(items: entry.annotations)
-        draftAnnotation = nil
-        syncAnnotationsToChrome()
-        finalizeSelectionAndClassify(triggerSource: .historyReplay)
         return true
     }
 

@@ -84,9 +84,7 @@ final class AXElementSnapper {
     private let minInterval: CFAbsoluteTime = 0.045
 
     init() {
-        let el = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(el, 0.04)
-        self.systemWide = el
+        self.systemWide = AXUIElementCreateSystemWide()
     }
 
     func query(
@@ -118,18 +116,20 @@ final class AXElementSnapper {
             if err == .success, let element = found {
                 var pid: pid_t = 0
                 AXUIElementGetPid(element, &pid)
-                if pid != self.ownPID,
-                   let cgRect = Self.readFrame(of: element) {
-                    let appKitRect = SelectionGeometry.convertCGWindowRectToAppKit(
-                        cgRect,
-                        primaryDisplayHeight: primaryDisplayHeight
-                    )
-                    let clipped = appKitRect.intersection(displayFrame)
-                    if !clipped.isNull,
-                       clipped.width >= 12,
-                       clipped.height >= 12,
-                       clipped.width * clipped.height < displayFrame.width * displayFrame.height * 0.98 {
-                        resultRect = clipped.offsetBy(dx: -displayFrame.origin.x, dy: -displayFrame.origin.y)
+                if pid != self.ownPID {
+                    AXUIElementSetMessagingTimeout(element, 0.04)
+                    if let cgRect = Self.readFrame(of: element) {
+                        let appKitRect = SelectionGeometry.convertCGWindowRectToAppKit(
+                            cgRect,
+                            primaryDisplayHeight: primaryDisplayHeight
+                        )
+                        let clipped = appKitRect.intersection(displayFrame)
+                        if !clipped.isNull,
+                           clipped.width >= 12,
+                           clipped.height >= 12,
+                           clipped.width * clipped.height < displayFrame.width * displayFrame.height * 0.98 {
+                            resultRect = clipped.offsetBy(dx: -displayFrame.origin.x, dy: -displayFrame.origin.y)
+                        }
                     }
                 }
             }

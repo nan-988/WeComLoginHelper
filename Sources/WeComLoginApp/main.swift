@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = AppPreferences.shared
     private let trafficLightGuard = WeComTrafficLightGuard()
-    private let captureHistory = CaptureHistoryStore(maxCount: 20)
+    private let captureHistory = CaptureHistoryStore(maxCount: 20, maxMemoryBytes: 128 * 1024 * 1024)
     private var lastCaptureSelection: (displayID: CGDirectDisplayID, rect: CGRect)?
     private var delayedCaptureWorkItem: DispatchWorkItem?
     private var delayedCountdownRemaining: Int = 0
@@ -403,12 +403,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onCheckAccessibility() {
         if !AXHelper.isAccessibilityTrusted() {
             promptAccessibilityPermission()
+            SystemPrivacySettings.openAccessibilitySettings()
         }
     }
 
     @objc private func onCheckScreenRecording() {
         if !ScreenCaptureService.hasScreenRecordingPermission() {
             ScreenCaptureService.requestScreenRecordingPermission()
+            SystemPrivacySettings.openScreenRecordingSettings()
         }
     }
 

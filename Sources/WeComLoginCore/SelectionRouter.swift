@@ -61,11 +61,47 @@ public enum SelectionRouter {
 
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         let cropRect = rawRect.integral.intersection(bounds)
-        guard !cropRect.isNull, !cropRect.isEmpty else {
+        guard !cropRect.isNull, !cropRect.isEmpty,
+              let cropped = image.cropping(to: cropRect) else {
             return nil
         }
 
-        return image.cropping(to: cropRect)
+        // Copy cropped pixels into an independent buffer so the full-screen image can be freed immediately.
+        return detachCopy(of: cropped) ?? cropped
+    }
+
+    public static func detachCopy(of image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+
+        let targetSpace: CGColorSpace = {
+            if let cs = image.colorSpace, cs.model == .rgb {
+                return cs
+            }
+            return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: targetSpace,
+            bitmapInfo: bitmapInfo
+        ) ?? CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        )
+        guard let ctx else { return nil }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 
     public static func shouldAutoLoginOnQR(

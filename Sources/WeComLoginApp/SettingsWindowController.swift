@@ -480,6 +480,7 @@ private final class SettingsViewModel: ObservableObject {
         if !AXHelper.isAccessibilityTrusted() {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
+            SystemPrivacySettings.openAccessibilitySettings()
         }
         refreshPermissions()
     }
@@ -487,8 +488,29 @@ private final class SettingsViewModel: ObservableObject {
     func requestScreenRecording() {
         if !ScreenCaptureService.hasScreenRecordingPermission() {
             ScreenCaptureService.requestScreenRecordingPermission()
+            SystemPrivacySettings.openScreenRecordingSettings()
         }
         refreshPermissions()
+    }
+}
+
+enum SystemPrivacySettings {
+    static func openAccessibilitySettings() {
+        openPrivacyAnchor("Privacy_Accessibility")
+    }
+
+    static func openScreenRecordingSettings() {
+        openPrivacyAnchor("Privacy_ScreenCapture")
+    }
+
+    private static func openPrivacyAnchor(_ anchor: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)"),
+           NSWorkspace.shared.open(url) {
+            return
+        }
+        if let fallback = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
+            NSWorkspace.shared.open(fallback)
+        }
     }
 }
 
@@ -664,6 +686,12 @@ private struct GeneralHotKeysTab: View {
                     granted: vm.isScreenRecordingGranted,
                     action: { vm.requestScreenRecording() }
                 )
+
+                if !vm.isAccessibilityTrusted || !vm.isScreenRecordingGranted {
+                    Text("若系统设置列表中已勾选但仍显示未开启（如重装或重签名后），请选中本软件点「-」移除后重新添加。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } header: {
                 Text("系统权限")
             }

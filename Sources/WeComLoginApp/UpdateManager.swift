@@ -242,48 +242,57 @@ final class UpdateManager: ObservableObject {
                     }
                 }
 
-                // 3. Verify SHA-256
-                self.setState(.verifying(release, detail: "正在校验 SHA-256 哈希…"))
-                let zipData = try Data(contentsOf: zipURL)
-                guard UpdateChecker.verifySHA256(data: zipData, expectedHex: expectedHash) else {
-                    throw UpdateCheckerError.checksumMismatch
-                }
-
-                // 4. Extract zip with ditto
-                self.setState(.verifying(release, detail: "正在解压更新包…"))
+                // 3-6. Verify SHA-256 (streaming), extract with ditto, validate Info.plist, and verify code signature off the main thread.
+                let expectedBundleID = self.currentBundleIdentifier
+                let expectedVersion = release.version
                 let extractDir = workDir.appendingPathComponent("extracted", isDirectory: true)
-                try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
-                try Self.runProcess(executable: "/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path])
-
-                guard let extractedApp = Self.findFirstAppBundle(in: extractDir) else {
-                    throw UpdateCheckerError.invalidBundle("压缩包内未找到 .app 文件")
+                let onStatus: @Sendable (String) -> Void = { [weak self] detail in
+                    Task { @MainActor in
+                        self?.setState(.verifying(release, detail: detail))
+                    }
                 }
+                let extractedApp = try await Task.detached(priority: .userInitiated) { () -> URL in
+                    let fm = FileManager.default
 
-                // 5. Verify Info.plist bundle identifier & version
-                self.setState(.verifying(release, detail: "正在校验版本与签名…"))
-                let plistURL = extractedApp.appendingPathComponent("Contents/Info.plist")
-                guard let plistData = try? Data(contentsOf: plistURL),
-                      let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else {
-                    throw UpdateCheckerError.invalidBundle("缺少或损坏的 Info.plist")
-                }
+                    onStatus("正在校验 SHA-256 哈希…")
+                    guard try UpdateChecker.verifySHA256(fileURL: zipURL, expectedHex: expectedHash) else {
+                        throw UpdateCheckerError.checksumMismatch
+                    }
 
-                let newBundleID = plist["CFBundleIdentifier"] as? String ?? ""
-                guard newBundleID == self.currentBundleIdentifier else {
-                    throw UpdateCheckerError.invalidBundle("Bundle ID 不匹配（\(newBundleID)）")
-                }
+                    onStatus("正在解压更新包…")
+                    try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+                    try Self.runProcess(executable: "/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path])
 
-                let newVersionStr = plist["CFBundleShortVersionString"] as? String ?? ""
-                guard let newVersion = SemanticVersion(parsing: newVersionStr),
-                      newVersion == release.version else {
-                    throw UpdateCheckerError.invalidBundle("版本号不匹配（\(newVersionStr) != \(release.version.canonicalString)）")
-                }
+                    guard let appURL = Self.findFirstAppBundle(in: extractDir) else {
+                        throw UpdateCheckerError.invalidBundle("压缩包内未找到 .app 文件")
+                    }
 
-                // 6. Verify code signature strictly
-                do {
-                    try Self.runProcess(executable: "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
-                } catch {
-                    throw UpdateCheckerError.codeSignFailed(error.localizedDescription)
-                }
+                    onStatus("正在校验版本与签名…")
+                    let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+                    guard let plistData = try? Data(contentsOf: plistURL),
+                          let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else {
+                        throw UpdateCheckerError.invalidBundle("缺少或损坏的 Info.plist")
+                    }
+
+                    let newBundleID = plist["CFBundleIdentifier"] as? String ?? ""
+                    guard newBundleID == expectedBundleID else {
+                        throw UpdateCheckerError.invalidBundle("Bundle ID 不匹配（\(newBundleID)）")
+                    }
+
+                    let newVersionStr = plist["CFBundleShortVersionString"] as? String ?? ""
+                    guard let newVersion = SemanticVersion(parsing: newVersionStr),
+                          newVersion == expectedVersion else {
+                        throw UpdateCheckerError.invalidBundle("版本号不匹配（\(newVersionStr) != \(expectedVersion.canonicalString)）")
+                    }
+
+                    do {
+                        try Self.runProcess(executable: "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", appURL.path])
+                    } catch {
+                        throw UpdateCheckerError.codeSignFailed(error.localizedDescription)
+                    }
+
+                    return appURL
+                }.value
 
                 // 7. Write & launch detached replacement script, then terminate self
                 self.setState(.installing(release))
@@ -395,11 +404,23 @@ final class UpdateManager: ObservableObject {
         let errPipe = Pipe()
         proc.standardError = errPipe
         proc.standardOutput = FileHandle.nullDevice
+
+        final class StderrBox: @unchecked Sendable { var data = Data() }
+        let errHandle = errPipe.fileHandleForReading
+        let stderrBox = StderrBox()
+        let group = DispatchGroup()
+
         try proc.run()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrBox.data = errHandle.readDataToEndOfFile()
+            group.leave()
+        }
         proc.waitUntilExit()
+        group.wait()
+
         if proc.terminationStatus != 0 {
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let errText = String(data: stderrBox.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw NSError(
                 domain: "UpdateManager",
                 code: Int(proc.terminationStatus),
