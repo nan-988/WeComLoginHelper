@@ -31,6 +31,37 @@ func runTest(_ name: String, _ body: () throws -> Void) {
     }
 }
 
+runTest("loginCapsuleCentersOnScanDisplayAndClearsMenuBar") {
+    let screen = CGRect(x: -1920, y: 200, width: 1840, height: 1048)
+    for width: CGFloat in [240, 297, 360] {
+        let frame = LoginCapsuleLayout.frame(in: screen, preferredWidth: width)
+        try expect(frame.midX == screen.midX && frame.maxY == screen.maxY - 14, "wrong external display position")
+        try expect(frame.width == width && frame.height == 54, "unexpected capsule size")
+    }
+}
+
+runTest("loginCapsuleClampsWidthAndFitsSmallVisibleFrames") {
+    let normal = CGRect(x: 20, y: -900, width: 1280, height: 860)
+    try expect(LoginCapsuleLayout.frame(in: normal, preferredWidth: 0).width == 240, "minimum width")
+    try expect(LoginCapsuleLayout.frame(in: normal, preferredWidth: 900).width == 360, "maximum width")
+    for height: CGFloat in [42, 60, 70] {
+        let small = CGRect(x: 1300, y: -800, width: 220, height: height)
+        let frame = LoginCapsuleLayout.frame(in: small, preferredWidth: 360)
+        try expect(small.contains(frame) && frame.midX == small.midX, "capsule clipped on small screen")
+    }
+}
+
+runTest("loginFeedbackHandlesEarlyTakeoverAndFailure") {
+    let error = WeComDriverError.userTakeover(stage: "发送前", reason: "目标会话已变化", wroteLink: false,
+                                             sent: false, confirmAttempted: false, confirmed: false)
+    let result = LoginFeedback(error: error)
+    try expect(result == .takeover(message: "目标会话已变化", confirmed: false), "early takeover classified as failure")
+    try expect(result.duration == 2.5 && result.shouldNotify, "takeover needs a notification")
+    let failure = LoginFeedback(error: WeComDriverError.weComNotRunning)
+    try expect(failure == .failed(message: "企业微信未运行") && failure.duration == 3 && failure.shouldNotify, "failure summary")
+    try expect(LoginFeedback.loading.duration == nil, "loading must not time out")
+}
+
 let examplePolicy = ConfirmPagePolicy(
     trustedHosts: ["sso.example.com", "*.example.com"],
     expectedPathKeywords: ["/scanQRCodeAuthorize", "扫码认证"]
@@ -3339,6 +3370,9 @@ runTest("flowEngineRealRestoreNeverMisreportsTakeoverAndStopsStealthOnce") {
             && successReport.takeoverNotice == nil,
         "real restore on success must not report takeover"
     )
+    let successFeedback = LoginFeedback(report: successReport)
+    guard successFeedback == .succeeded(systemPrompt: successReport.systemPrompt) else { throw AssertionFailure(description: "wrong succeeded feedback") }
+    try expect(successFeedback.duration == 1.8 && !successFeedback.shouldNotify, "wrong succeeded notice policy")
     try expect(
         successMock.currentHeader == "其他同事"
             && successMock.markedTakeoverReasons.isEmpty
@@ -3399,6 +3433,9 @@ runTest("flowEngineRealRestoreNeverMisreportsTakeoverAndStopsStealthOnce") {
             && manualReport.takeoverNotice == nil,
         "manual confirm must report restoredChat without takeover"
     )
+    let manualFeedback = LoginFeedback(report: manualReport)
+    guard manualFeedback == .manualConfirm(systemPrompt: manualReport.systemPrompt) else { throw AssertionFailure(description: "wrong manualConfirm feedback") }
+    try expect(manualFeedback.duration == 2.5 && manualFeedback.shouldNotify, "wrong manualConfirm notice policy")
     try expect(
         manualMock.currentHeader == "其他同事"
             && manualMock.markedTakeoverReasons.isEmpty
@@ -3440,6 +3477,9 @@ runTest("flowEngineRealRestoreNeverMisreportsTakeoverAndStopsStealthOnce") {
             && postCloseReport.takeoverNotice != nil,
         "user switch before restore after closing window must yield"
     )
+    let postCloseFeedback = LoginFeedback(report: postCloseReport)
+    guard case .takeover(_, true) = postCloseFeedback else { throw AssertionFailure(description: "wrong takeover feedback") }
+    try expect(postCloseFeedback.duration == 2.5 && postCloseFeedback.shouldNotify, "wrong takeover notice policy")
     try expect(
         postCloseTakeover.restoreCount == 0
             && postCloseTakeover.stopStealthCount == 1

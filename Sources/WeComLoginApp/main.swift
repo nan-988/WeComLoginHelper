@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotKeyManager: HotKeyManager!
     private var settingsController: SettingsWindowController?
     private var overlayController: SelectionOverlayController?
+    private let loginCapsule = LoginCapsuleController()
     private var isRunning = false
     private var isTestingChat = false
     private var isShowingConfirmHostPrompt = false
@@ -570,6 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         isRunning = true
         resetIconWorkItem?.cancel()
+        loginCapsule.hide()
         setStatusIcon("hourglass", tooltip: "正在准备框选")
         Task { [weak self] in
             guard let self else { return }
@@ -610,16 +612,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .cancel:
             break
 
-        case .weComLogin(let url):
-            startBackgroundWeComLogin(url: url, previousFrontApp: previousFrontApp)
+        case .weComLogin(let url, let screenRect):
+            startBackgroundWeComLogin(url: url, previousFrontApp: previousFrontApp, screenRect: screenRect)
 
-        case .trustHostAndLogin(let url, let host):
+        case .trustHostAndLogin(let url, let host, let screenRect):
             prefs.addAllowedHost(host)
             settingsController?.reloadPreferences()
             if let menu = statusItem.menu {
                 rebuildMenu(menu)
             }
-            startBackgroundWeComLogin(url: url, previousFrontApp: previousFrontApp)
+            startBackgroundWeComLogin(url: url, previousFrontApp: previousFrontApp, screenRect: screenRect)
 
         case .copyColor(let text):
             let pb = NSPasteboard.general
@@ -670,6 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startBackgroundWeComLogin(
         url: String,
         previousFrontApp: NSRunningApplication?,
+        screenRect: CGRect,
         promptedConfirmHosts: Set<String> = []
     ) {
         guard !isBusy else {
@@ -692,6 +695,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         isRunning = true
+        loginCapsule.show(.loading, screenRect: screenRect)
         statusText = "状态：正在后台认证..."
         setStatusIcon("hourglass", tooltip: "正在后台完成企微认证...")
         let options = currentLoginOptions()
@@ -728,6 +732,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             : frontApp?.processIdentifier
 
         isRunning = true
+        loginCapsule.hide()
         statusText = "状态：请框选登录二维码..."
         setStatusIcon("hourglass", tooltip: "正在识别二维码并后台认证...")
 
@@ -737,6 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 let rawURL = try QRScanner.captureAndDecodeInteractive()
                 DispatchQueue.main.async {
+                    self.loginCapsule.show(.loading)
                     self.statusText = "状态：正在后台认证..."
                 }
                 self.runBackgroundWeComLogin(
@@ -757,6 +763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.isRunning = false
                     self.statusText = "失败：\(String(safeMsg.prefix(40)))"
                     self.flashIcon("exclamationmark.triangle")
+                    self.loginCapsule.show(LoginFeedback(error: error))
                     Notifier.shared.notify(title: "未完成认证", body: safeMsg)
                 }
             }
@@ -789,20 +796,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 options: options
             )
             let sec = String(format: "%.1fs", Double(report.confirmElapsedMs) / 1000.0)
-            let title = report.confirmed ? "已提交登录确认" : "确认页已打开"
-            let body: String
-            if let notice = report.takeoverNotice {
-                body = notice
-            } else {
-                body = report.confirmed
-                    ? "已提交「\(report.systemPrompt)」确认（耗时 \(sec)），请在原浏览器查看登录结果。"
-                    : "已打开「\(report.systemPrompt)」确认页，请在企业微信窗口中手动确认。"
-            }
+            let feedback = LoginFeedback(report: report)
             DispatchQueue.main.async {
                 self.isRunning = false
                 self.statusText = "上次：\(report.systemPrompt) (\(sec))"
                 self.flashIcon("checkmark.circle")
-                Notifier.shared.notify(title: title, body: body)
+                self.loginCapsule.show(feedback)
+                if feedback.shouldNotify {
+                    Notifier.shared.notify(
+                        title: report.confirmed ? "已提交登录确认" : "确认页已打开",
+                        body: report.takeoverNotice ?? "已打开「\(report.systemPrompt)」确认页，请在企业微信窗口中手动确认。"
+                    )
+                }
             }
         } catch {
             let safeMsg = URLValidator.redactSensitive(error.localizedDescription)
@@ -823,6 +828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self.statusText = "失败：\(String(safeMsg.prefix(40)))"
                 self.flashIcon("exclamationmark.triangle")
+                self.loginCapsule.show(LoginFeedback(error: error))
                 Notifier.shared.notify(title: "未完成认证", body: safeMsg)
             }
         }
@@ -834,6 +840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         previousFrontAppPID: pid_t?,
         promptedConfirmHosts: Set<String>
     ) {
+        let scanFrame = loginCapsule.scanScreenFrame
+        loginCapsule.hide()
         isShowingConfirmHostPrompt = true
         statusText = "等待确认信任域名：\(host)"
         setStatusIcon("exclamationmark.shield", tooltip: "确认页域名未在信任列表中：\(host)")
@@ -875,6 +883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             startBackgroundWeComLogin(
                 url: rawURL,
                 previousFrontApp: previousApp,
+                screenRect: scanFrame,
                 promptedConfirmHosts: promptedConfirmHosts.union([host])
             )
         } else {

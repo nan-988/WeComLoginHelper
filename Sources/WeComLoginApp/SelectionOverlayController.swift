@@ -6,8 +6,8 @@ import UniformTypeIdentifiers
 import WeComLoginCore
 
 enum OverlayAction {
-    case weComLogin(url: String)
-    case trustHostAndLogin(url: String, host: String)
+    case weComLogin(url: String, screenRect: CGRect)
+    case trustHostAndLogin(url: String, host: String, screenRect: CGRect)
     case pin(image: CGImage, screenRect: CGRect, historyEntry: CaptureHistoryEntry?)
     case copyImage(image: CGImage, historyEntry: CaptureHistoryEntry?)
     case copyColor(text: String)
@@ -1208,7 +1208,7 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
 
                 if SelectionRouter.shouldAutoLoginOnQR(route: route, autoLoginEnabled: job.autoEnabled, source: job.triggerSource),
                    case .weComLogin(let url, _) = route {
-                    self.onAction(.weComLogin(url: url))
+                    self.onAction(.weComLogin(url: url, screenRect: self.selectionInScreenCoords()))
                     return
                 }
                 self.showToolbar(for: route)
@@ -1479,14 +1479,14 @@ private final class SelectionOverlayView: NSView, NSTextViewDelegate {
         let bar = OverlayToolbarView(state: state)
         bar.onWeComLogin = { [weak self] in
             guard let self, case .weComLogin(let url, _) = self.currentRoute else { return }
-            self.onAction(.weComLogin(url: url))
+            self.onAction(.weComLogin(url: url, screenRect: self.selectionInScreenCoords()))
         }
         bar.onTrustHostAndLogin = { [weak self] url, host in
             guard let self,
                   let candidateHost = URLValidator.candidateLoginHost(for: url),
                   candidateHost == host.lowercased(),
                   !URLValidator.hostMatches(candidateHost, allowedPatterns: self.allowedHosts) else { return }
-            self.onAction(.trustHostAndLogin(url: url, host: candidateHost))
+            self.onAction(.trustHostAndLogin(url: url, host: candidateHost, screenRect: self.selectionInScreenCoords()))
         }
         bar.onSelectTool = { [weak self] tool in
             guard let self else { return }
