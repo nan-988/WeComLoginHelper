@@ -4479,5 +4479,82 @@ runTest("updateCheckerStreamingSHA256Verification") {
     try expect(try UpdateChecker.sha256Hex(ofFileAt: emptyURL, chunkSize: 4096) == emptyExpected, "empty file streaming SHA-256 mismatch")
 }
 
+runTest("falseHiddenResetPolicyRequiresStaleHiddenBackgroundAfterMenu") {
+    try expect(
+        StealthGuard.shouldResetFalseHidden(offscreen: false, hidden: true, front: false, menuTried: true, alreadyReset: false),
+        "on-screen background app with axHidden=true after menu hide must trigger one resetHidden"
+    )
+    try expect(
+        !StealthGuard.shouldResetFalseHidden(offscreen: true, hidden: true, front: false, menuTried: true, alreadyReset: false),
+        "already offscreen must not reset"
+    )
+    try expect(
+        !StealthGuard.shouldResetFalseHidden(offscreen: false, hidden: false, front: false, menuTried: true, alreadyReset: false),
+        "hidden=false must not use false-hidden reset"
+    )
+    try expect(
+        !StealthGuard.shouldResetFalseHidden(offscreen: false, hidden: nil, front: false, menuTried: true, alreadyReset: false),
+        "unknown hidden state must not reset"
+    )
+    try expect(
+        !StealthGuard.shouldResetFalseHidden(offscreen: false, hidden: true, front: true, menuTried: true, alreadyReset: false),
+        "frontmost WeCom must never be reset"
+    )
+    try expect(
+        !StealthGuard.shouldResetFalseHidden(offscreen: false, hidden: true, front: false, menuTried: false, alreadyReset: false),
+        "must try menu hide before resetting hidden flag"
+    )
+    try expect(
+        !StealthGuard.shouldResetFalseHidden(offscreen: false, hidden: true, front: false, menuTried: true, alreadyReset: true),
+        "must never loop resetHidden more than once"
+    )
+}
+
+runTest("conversationLookupCacheAndFastCandidateIndices") {
+    let cache = WeComDriver.ConversationLookupCache(ttl: .seconds(600))
+    let t0 = ContinuousClock.now
+    cache.recordFullVerification(pid: 100, chatName: "文件传输助手", totalRowCount: 672, matchedIndex: 2, now: t0)
+    try expect(cache.hint(for: 100, chatName: "文件传输助手", totalRowCount: 672, now: t0 + .seconds(30)) == 2, "matching pid/chat/count within TTL must hit")
+    try expect(cache.hint(for: 100, chatName: "文件传输助手", totalRowCount: 673, now: t0 + .seconds(30)) == nil, "row count change must invalidate fast path")
+    try expect(cache.hint(for: 100, chatName: "其他会话", totalRowCount: 672, now: t0 + .seconds(30)) == nil, "chat change must miss")
+    try expect(cache.hint(for: 101, chatName: "文件传输助手", totalRowCount: 672, now: t0 + .seconds(30)) == nil, "pid change must miss")
+
+    cache.updateMatchedIndex(pid: 100, chatName: "文件传输助手", totalRowCount: 672, matchedIndex: 5)
+    try expect(cache.hint(for: 100, chatName: "文件传输助手", totalRowCount: 672, now: t0 + .seconds(599)) == 5, "updated index must be returned within original TTL")
+    try expect(cache.hint(for: 100, chatName: "文件传输助手", totalRowCount: 672, now: t0 + .seconds(601)) == nil, "index update must not extend full-scan TTL indefinitely")
+
+    let headOnly = WeComDriver.fastCandidateIndices(totalRows: 672, hintIndex: 2, headCount: 16, windowRadius: 3)
+    try expect(headOnly == Array(0..<16), "near-top hint should scan unique head indices")
+
+    let withWindow = WeComDriver.fastCandidateIndices(totalRows: 672, hintIndex: 30, headCount: 16, windowRadius: 3)
+    try expect(withWindow == Array(0..<16) + Array(27...33), "lower hint should scan head plus local window")
+
+    let tiny = WeComDriver.fastCandidateIndices(totalRows: 5, hintIndex: 10, headCount: 16, windowRadius: 3)
+    try expect(tiny == Array(0..<5), "small table must clamp safely")
+}
+
+runTest("nearbyRestoreIndicesCoversShiftedRowAndClampsBounds") {
+    try expect(
+        WeComDriver.nearbyRestoreIndices(totalRows: 672, anchorIndex: 16) == Array(14...22),
+        "known anchor should search -2...+6 around previous row index"
+    )
+    try expect(
+        WeComDriver.nearbyRestoreIndices(totalRows: 672, anchorIndex: 0) == Array(0...6),
+        "top anchor must clamp lower bound at 0"
+    )
+    try expect(
+        WeComDriver.nearbyRestoreIndices(totalRows: 10, anchorIndex: 9) == Array(7...9),
+        "tail anchor must clamp upper bound at totalRows-1"
+    )
+    try expect(
+        WeComDriver.nearbyRestoreIndices(totalRows: 672, anchorIndex: nil) == Array(0..<16),
+        "nil anchor should scan top head window"
+    )
+    try expect(
+        WeComDriver.nearbyRestoreIndices(totalRows: 0, anchorIndex: 3).isEmpty,
+        "empty table must return empty indices"
+    )
+}
+
 print("Summary: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

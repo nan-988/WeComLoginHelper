@@ -127,6 +127,8 @@ public final class LiveWeComBackend: WeComFlowBackend {
     private var previousScrollValue: Double?
     private var targetRows: [AXUIElement] = []
     private var previousSelectedRows: [AXUIElement] = []
+    private var previousChatTitle: String?
+    private var previousRowIndex: Int?
     private var didRestore = false
 
     private var headerPath: [Int]?
@@ -238,7 +240,7 @@ public final class LiveWeComBackend: WeComFlowBackend {
            WeComDriver.findComposeInputArea(in: mainWin, path: &editorPath) == nil {
             missingInputSince = .now
         }
-        var matches = WeComDriver.findConversationRows(in: mainWin, named: name)
+        var matches = WeComDriver.findConversationRows(in: mainWin, named: name, pid: pid, allowCache: !options.dryRun)
         var headerMatches = isChatHeaderMatching(name)
         if !headerMatches { missingInputSince = nil }
 
@@ -258,7 +260,7 @@ public final class LiveWeComBackend: WeComFlowBackend {
                     guard let value = AXHelper.attribute(sb.bar, kAXValueAttribute) as? NSNumber else { return false }
                     return value.doubleValue <= 0.01
                 }, stop: { self.takeoverReason() != nil }, scan: {
-                    WeComDriver.findConversationRows(in: mainWin, named: name, scrollStart: scrollStart)
+                    WeComDriver.findConversationRows(in: mainWin, named: name, pid: self.pid, allowCache: false, scrollStart: scrollStart)
                 }) {
                     matches = rescanned
                     headerMatches = isChatHeaderMatching(name)
@@ -268,8 +270,15 @@ public final class LiveWeComBackend: WeComFlowBackend {
 
         convTable = matches.table
         targetRows = matches.rows
+        previousChatTitle = nil
+        previousRowIndex = nil
         if let table = convTable {
             previousSelectedRows = (AXHelper.attribute(table, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? []
+            if previousSelectedRows.count == 1 {
+                let prevRow = previousSelectedRows[0]
+                previousChatTitle = WeComDriver.primaryTitle(of: prevRow)
+                previousRowIndex = (AXHelper.attribute(prevRow, "AXIndex") as? NSNumber)?.intValue
+            }
         }
         return (matches.rows.count, headerMatches)
     }
@@ -305,7 +314,8 @@ public final class LiveWeComBackend: WeComFlowBackend {
             selectFallback: { needsRelocate in
                 guard self.takeoverReason() == nil else { return nil }
                 if needsRelocate {
-                    let rescanned = WeComDriver.findConversationRows(in: mainWin, named: name)
+                    WeComDriver.conversationLookupCache.invalidate(pid: self.pid)
+                    let rescanned = WeComDriver.findConversationRows(in: mainWin, named: name, pid: self.pid, allowCache: false)
                     guard self.takeoverReason() == nil,
                           let freshTable = rescanned.table,
                           rescanned.rows.count == 1,
@@ -355,7 +365,7 @@ public final class LiveWeComBackend: WeComFlowBackend {
     }
 
     public func restorePreviousChatIfStillOn(expectedChat: String) -> Bool {
-        guard !didRestore, takeoverReason() == nil, let table = convTable else {
+        guard !didRestore, takeoverReason() == nil, let mainWin, let table = convTable else {
             return false
         }
         didRestore = true
@@ -363,12 +373,105 @@ public final class LiveWeComBackend: WeComFlowBackend {
             markUserTakeover(.chatSwitched)
             return false
         }
-        guard takeoverReason() == nil else { return false }
-        let restoredSelection = !previousSelectedRows.isEmpty && WeComDriver.restoreSelection(previousSelectedRows, in: table)
+        guard takeoverReason() == nil, !previousSelectedRows.isEmpty else { return false }
+
+        let start = ContinuousClock.now
+        let activeTable = table
+        var activeRow = previousSelectedRows[0]
+        var relocated = false
+        let prevTitle = previousChatTitle
+        let prevIndex = previousRowIndex
+
+        func relocatePreviousRow() -> AXUIElement? {
+            guard let prevTitle else { return nil }
+            let rows = (AXHelper.attribute(activeTable, kAXRowsAttribute) as? [AXUIElement]) ?? []
+            let indices = WeComDriver.nearbyRestoreIndices(totalRows: rows.count, anchorIndex: prevIndex)
+            var found: [AXUIElement] = []
+            for idx in indices {
+                let row = rows[idx]
+                let matched = WeComDriver.matchesConversation(prevTitle, title: WeComDriver.standardConversationTitle(row)) {
+                    WeComDriver.rowMatchesPrimaryTitle(row, named: prevTitle)
+                }
+                if matched { found.append(row) }
+            }
+            return found.count == 1 ? found[0] : nil
+        }
+
+        if let prevTitle, !WeComDriver.rowMatchesPrimaryTitle(activeRow, named: prevTitle) {
+            if let fresh = relocatePreviousRow() {
+                activeRow = fresh
+                relocated = true
+            } else {
+                // Retry after restoring scroll offset if the original chat was scrolled out of view.
+                restoreScrollIfNeeded()
+                if let fresh = relocatePreviousRow() {
+                    activeRow = fresh
+                    relocated = true
+                } else {
+                    let ms = Int(start.duration(to: .now) / .milliseconds(1))
+                    let line = "hadTitle=true relocated=false outcome=notFound attempts=0 fallback=none elapsedMs=\(ms)"
+                    Logger(subsystem: "com.local.WeComLoginHelper", category: "ChatRestore").notice("\(line, privacy: .public)")
+                    return false
+                }
+            }
+        }
+
+        var restoreHeaderPath: [Int]?
+        func isRestored() -> Bool {
+            if let prevTitle {
+                return WeComDriver.isChatHeaderMatching(prevTitle, in: mainWin, path: &restoreHeaderPath)
+            }
+            return !isChatHeaderMatching(expectedChat)
+        }
+
+        let app = WeComDriver.axApp(for: pid)
+        func ensureMainIfNeeded() {
+            guard takeoverReason() == nil else { return }
+            if AXHelper.attribute(app, kAXMainWindowAttribute).map({ CFEqual($0, mainWin) }) != true {
+                _ = AXHelper.setAttribute(kAXMainAttribute, value: kCFBooleanTrue, on: mainWin)
+            }
+        }
+
+        let outcome = WeComDriver.switchChatWithRetry(
+            initialTimeout: 0.35,
+            retryTimeout: 0.55,
+            pollInterval: 0.04,
+            shouldAbort: { self.takeoverReason() != nil },
+            headerReady: isRestored,
+            rowStillValid: {
+                if let prevTitle {
+                    return WeComDriver.rowMatchesPrimaryTitle(activeRow, named: prevTitle)
+                }
+                return AXHelper.stringAttribute(activeRow, kAXRoleAttribute) == kAXRowRole
+            },
+            selectInitial: {
+                ensureMainIfNeeded()
+                return WeComDriver.selectRow(activeRow, in: activeTable)
+            },
+            selectFallback: { needsRelocate in
+                guard self.takeoverReason() == nil else { return nil }
+                ensureMainIfNeeded()
+                if needsRelocate, let fresh = relocatePreviousRow() {
+                    activeRow = fresh
+                    relocated = true
+                    let result = WeComDriver.selectRowWithFallback(activeRow, in: activeTable).result
+                    return (.relocateAndSelect, result)
+                }
+                if let prevTitle, !WeComDriver.rowMatchesPrimaryTitle(activeRow, named: prevTitle) {
+                    return nil
+                }
+                return WeComDriver.selectRowWithFallback(activeRow, in: activeTable)
+            }
+        )
+
         if takeoverReason() == nil {
             restoreScrollIfNeeded()
         }
-        return restoredSelection
+        let elapsedMs = Int(start.duration(to: .now) / .milliseconds(1))
+        let line = "hadTitle=\(prevTitle != nil) relocated=\(relocated) outcome=\(outcome.outcome) " +
+            "attempts=\(outcome.attempts) fallback=\(outcome.fallback.rawValue) elapsedMs=\(elapsedMs)"
+        Logger(subsystem: "com.local.WeComLoginHelper", category: "ChatRestore").notice("\(line, privacy: .public)")
+        return outcome.succeeded
     }
 
     private func restoreScrollIfNeeded() {
@@ -1575,9 +1678,116 @@ public enum WeComDriver {
         return stop() ? nil : scan()
     }
 
+    package final class ConversationLookupCache: @unchecked Sendable {
+        package struct Entry: Equatable {
+            package let pid: pid_t
+            package let chatName: String
+            package let totalRowCount: Int
+            package var matchedIndex: Int
+            package let fullVerifiedAt: ContinuousClock.Instant
+        }
+
+        private let lock = NSLock()
+        private let ttl: Duration
+        private var entry: Entry?
+
+        package init(ttl: Duration = .seconds(600)) {
+            self.ttl = ttl
+        }
+
+        package func hint(
+            for pid: pid_t,
+            chatName: String,
+            totalRowCount: Int,
+            now: ContinuousClock.Instant = .now
+        ) -> Int? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry,
+                  entry.pid == pid,
+                  entry.chatName == chatName,
+                  entry.totalRowCount == totalRowCount,
+                  now - entry.fullVerifiedAt <= ttl else {
+                return nil
+            }
+            return entry.matchedIndex
+        }
+
+        package func recordFullVerification(
+            pid: pid_t,
+            chatName: String,
+            totalRowCount: Int,
+            matchedIndex: Int,
+            now: ContinuousClock.Instant = .now
+        ) {
+            guard pid != 0 else { return }
+            lock.lock()
+            entry = Entry(
+                pid: pid,
+                chatName: chatName,
+                totalRowCount: totalRowCount,
+                matchedIndex: matchedIndex,
+                fullVerifiedAt: now
+            )
+            lock.unlock()
+        }
+
+        package func updateMatchedIndex(
+            pid: pid_t,
+            chatName: String,
+            totalRowCount: Int,
+            matchedIndex: Int
+        ) {
+            lock.lock()
+            if var current = entry,
+               current.pid == pid,
+               current.chatName == chatName,
+               current.totalRowCount == totalRowCount {
+                current.matchedIndex = matchedIndex
+                entry = current
+            }
+            lock.unlock()
+        }
+
+        package func invalidate(pid: pid_t? = nil) {
+            lock.lock()
+            if let pid {
+                if entry?.pid == pid { entry = nil }
+            } else {
+                entry = nil
+            }
+            lock.unlock()
+        }
+    }
+
+    package static let conversationLookupCache = ConversationLookupCache()
+
+    package static func fastCandidateIndices(
+        totalRows: Int,
+        hintIndex: Int,
+        headCount: Int = 16,
+        windowRadius: Int = 3
+    ) -> [Int] {
+        guard totalRows > 0 else { return [] }
+        var indices = Set<Int>()
+        for i in 0..<min(headCount, totalRows) {
+            indices.insert(i)
+        }
+        if hintIndex >= 0 && hintIndex < totalRows {
+            let low = max(0, hintIndex - windowRadius)
+            let high = min(totalRows - 1, hintIndex + windowRadius)
+            for i in low...high {
+                indices.insert(i)
+            }
+        }
+        return indices.sorted()
+    }
+
     static func findConversationRows(
         in mainWin: AXUIElement,
         named chatName: String,
+        pid: pid_t = 0,
+        allowCache: Bool = false,
         scrollStart: ContinuousClock.Instant? = nil
     ) -> (table: AXUIElement?, rows: [AXUIElement]) {
         let start = ContinuousClock.now
@@ -1592,25 +1802,100 @@ public enum WeComDriver {
         let tableReady = ContinuousClock.now
         let rows = (AXHelper.attribute(table, kAXRowsAttribute) as? [AXUIElement]) ?? []
         let scanStart = ContinuousClock.now
+        func ms(_ duration: Duration) -> Int { Int(duration / .milliseconds(1)) }
+
+        if allowCache, pid != 0, scrollStart == nil,
+           let hintIndex = conversationLookupCache.hint(for: pid, chatName: chatName, totalRowCount: rows.count) {
+            let candidates = fastCandidateIndices(totalRows: rows.count, hintIndex: hintIndex)
+            var matchedRows: [AXUIElement] = []
+            var matchedIndex: Int?
+            var fullChecks = 0
+            var slowest = Duration.zero
+            for idx in candidates {
+                let row = rows[idx]
+                let rowStart = ContinuousClock.now
+                let matches = matchesConversation(chatName, title: standardConversationTitle(row)) {
+                    fullChecks += 1
+                    return rowMatchesPrimaryTitle(row, named: chatName)
+                }
+                if matches {
+                    matchedRows.append(row)
+                    matchedIndex = idx
+                }
+                slowest = max(slowest, rowStart.duration(to: .now))
+            }
+            if matchedRows.count > 1 {
+                conversationLookupCache.invalidate(pid: pid)
+                let line = "afterScroll=false cached=true scanned=\(candidates.count) rows=\(rows.count) " +
+                    "fullChecks=\(fullChecks) matches=\(matchedRows.count) " +
+                    "tableMs=\(ms(start.duration(to: tableReady))) rowsMs=\(ms(tableReady.duration(to: scanStart))) " +
+                    "scanMs=\(ms(scanStart.duration(to: .now))) maxRowMs=\(ms(slowest))"
+                Logger(subsystem: "com.local.WeComLoginHelper", category: "ChatLookup").notice("\(line, privacy: .public)")
+                return (table, matchedRows)
+            }
+            if matchedRows.count == 1, let hitIdx = matchedIndex {
+                conversationLookupCache.updateMatchedIndex(pid: pid, chatName: chatName, totalRowCount: rows.count, matchedIndex: hitIdx)
+                let line = "afterScroll=false cached=true scanned=\(candidates.count) rows=\(rows.count) " +
+                    "fullChecks=\(fullChecks) matches=1 " +
+                    "tableMs=\(ms(start.duration(to: tableReady))) rowsMs=\(ms(tableReady.duration(to: scanStart))) " +
+                    "scanMs=\(ms(scanStart.duration(to: .now))) maxRowMs=\(ms(slowest))"
+                Logger(subsystem: "com.local.WeComLoginHelper", category: "ChatLookup").notice("\(line, privacy: .public)")
+                return (table, matchedRows)
+            }
+            // Missed on fast path: invalidate and fall back to full scan below.
+            conversationLookupCache.invalidate(pid: pid)
+        }
+
         var matchedRows: [AXUIElement] = []
+        var matchedIndex: Int?
         var fullChecks = 0
         var slowest = Duration.zero
-        for row in rows {
+        for (idx, row) in rows.enumerated() {
             let rowStart = ContinuousClock.now
             let matches = matchesConversation(chatName, title: standardConversationTitle(row)) {
                 fullChecks += 1
                 return rowMatchesPrimaryTitle(row, named: chatName)
             }
-            if matches { matchedRows.append(row) }
+            if matches {
+                matchedRows.append(row)
+                matchedIndex = idx
+            }
             slowest = max(slowest, rowStart.duration(to: .now))
         }
-        func ms(_ duration: Duration) -> Int { Int(duration / .milliseconds(1)) }
-        let line = "afterScroll=\(scrollStart != nil) scrollMs=\(ms((scrollStart ?? start).duration(to: start))) " +
+        if pid != 0 {
+            if matchedRows.count == 1, let hitIdx = matchedIndex {
+                conversationLookupCache.recordFullVerification(
+                    pid: pid,
+                    chatName: chatName,
+                    totalRowCount: rows.count,
+                    matchedIndex: hitIdx
+                )
+            } else {
+                conversationLookupCache.invalidate(pid: pid)
+            }
+        }
+        let line = "afterScroll=\(scrollStart != nil) cached=false scrollMs=\(ms((scrollStart ?? start).duration(to: start))) " +
             "rows=\(rows.count) fullChecks=\(fullChecks) matches=\(matchedRows.count) " +
             "tableMs=\(ms(start.duration(to: tableReady))) rowsMs=\(ms(tableReady.duration(to: scanStart))) " +
             "scanMs=\(ms(scanStart.duration(to: .now))) maxRowMs=\(ms(slowest))"
         Logger(subsystem: "com.local.WeComLoginHelper", category: "ChatLookup").notice("\(line, privacy: .public)")
         return (table, matchedRows)
+    }
+
+    package static func nearbyRestoreIndices(
+        totalRows: Int,
+        anchorIndex: Int?,
+        before: Int = 2,
+        after: Int = 6
+    ) -> [Int] {
+        guard totalRows > 0 else { return [] }
+        guard let anchor = anchorIndex, anchor >= 0 else {
+            return Array(0..<min(16, totalRows))
+        }
+        let clampedAnchor = min(anchor, totalRows - 1)
+        let low = max(0, clampedAnchor - before)
+        let high = min(totalRows - 1, clampedAnchor + after)
+        return Array(low...high)
     }
 
     // WeCom 5.0.16 standard Mac row, measured relative to its cell, including offscreen rows.
@@ -1620,7 +1905,7 @@ public enum WeComDriver {
             title.minX - cell.minX == 69 && title.minY - cell.minY == 12
     }
 
-    private static func standardConversationTitle(_ row: AXUIElement) -> String? {
+    fileprivate static func standardConversationTitle(_ row: AXUIElement) -> String? {
         let cells = AXHelper.children(of: row)
         guard cells.count == 1,
               let (cell, raw) = AXHelper.framedAttribute(cells[0], role: kAXCellRole, attribute: kAXChildrenAttribute),
@@ -1628,6 +1913,22 @@ public enum WeComDriver {
               let (title, text) = AXHelper.framedAttribute(children[1], role: kAXStaticTextRole, attribute: kAXValueAttribute),
               isStandardTitle(cell: cell, childCount: children.count, title: title) else { return nil }
         return text as? String
+    }
+
+    fileprivate static func primaryTitle(of row: AXUIElement) -> String? {
+        if let fast = standardConversationTitle(row), !fast.isEmpty {
+            return fast
+        }
+        var texts: [(String, AXUIElement)] = []
+        AXHelper.walkRow(row, maxDepth: 4, maxNodes: 25, role: kAXStaticTextRole, attribute: kAXValueAttribute) { el, text in
+            if !text.isEmpty { texts.append((text, el)) }
+        }
+        guard !texts.isEmpty else { return nil }
+        let positioned = texts.compactMap { item -> (String, CGFloat)? in
+            guard let y = AXHelper.frame(of: item.1)?.minY else { return nil }
+            return (item.0, y)
+        }
+        return positioned.min(by: { $0.1 < $1.1 })?.0 ?? texts.first?.0
     }
 
     package static func matchesConversation(_ name: String, title: String?, verify: () -> Bool) -> Bool {

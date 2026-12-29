@@ -403,26 +403,89 @@ public final class StealthGuard {
 
     private typealias VisibilitySample = (windows: [CGSize?], list: [[String: Any]])
 
+    package static func shouldResetFalseHidden(
+        offscreen: Bool, hidden: Bool?, front: Bool, menuTried: Bool, alreadyReset: Bool
+    ) -> Bool {
+        !offscreen && hidden == true && !front && menuTried && !alreadyReset
+    }
+
+    private func tryResetFalseHidden() -> Bool {
+        guard canProceedWithHide(allowWhenStopped: false),
+              let app = NSRunningApplication(processIdentifier: weComPID),
+              app.bundleIdentifier == WeComInspector.weComBundleID,
+              !app.isTerminated,
+              !app.isActive,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier != weComPID else {
+            return false
+        }
+        hideLock.lock()
+        lock.withLock { recoveringWindow = true }
+        defer {
+            lock.withLock { recoveringWindow = false }
+            hideLock.unlock()
+        }
+        guard axHidden == true, canProceedWithHide(allowWhenStopped: false) else { return false }
+
+        // Toggle AXHidden off briefly without activating WeCom to break WindowServer's stale hidden state.
+        _ = AXHelper.setAttribute(kAXHiddenAttribute, value: kCFBooleanFalse, on: axApp)
+        _ = WeComDriver.waitUntil(timeout: 0.15, interval: 0.015) {
+            self.axHidden == false || !self.canProceedWithHide(allowWhenStopped: false)
+        }
+        guard !app.isTerminated, canProceedWithHide(allowWhenStopped: false) else { return false }
+
+        cycle = WindowHideCycle()
+        let hideErr = AXHelper.setAttribute(kAXHiddenAttribute, value: kCFBooleanTrue, on: axApp)
+        lastHideResult = hideErr.rawValue
+        if hideErr != .success {
+            let ok = app.hide()
+            lastAppKitResult = String(ok)
+        } else {
+            lastAppKitResult = "none"
+        }
+        lock.withLock { suppressionsApplied += 1 }
+        return true
+    }
+
     func waitUntilOffscreen(phase: StaticString, mainWindow: AXUIElement?) -> Bool {
         guard !observeOnly else { return true }
-        let deadline = ContinuousClock.now + .milliseconds(900)
+        var deadline = ContinuousClock.now + .milliseconds(900)
         var sample: VisibilitySample?
         var recovery: String?
+        var menuTriedAt: ContinuousClock.Instant?
+        var didResetFalseHidden = false
         repeat {
             if hasUserTakenOver { return false }
             sample = checkVisibility()
             if hasUserTakenOver { return false }
             if sample?.windows.isEmpty == true {
-                if let recovery {
-                    let detail = "phase=\(phase) windows=clear menu=\(recovery)"
+                if recovery != nil || didResetFalseHidden {
+                    let detail = "phase=\(phase) windows=clear menu=\(recovery ?? "none") resetHidden=\(didResetFalseHidden)"
                     Logger(subsystem: "com.local.WeComLoginHelper", category: "WindowVisibility").notice("\(detail, privacy: .public)")
                 }
                 return true
             }
-            if ContinuousClock.now >= deadline { break }
+            let now = ContinuousClock.now
+            if now >= deadline { break }
             if recovery == nil, let sample, let result = tryMenuRecovery(windows: sample.windows, deadline: deadline) {
                 recovery = result
+                menuTriedAt = ContinuousClock.now
                 continue // Always re-read the window list, even if AXPress returned success.
+            }
+            if let triedAt = menuTriedAt, now - triedAt >= .milliseconds(120) {
+                let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == weComPID
+                if Self.shouldResetFalseHidden(
+                    offscreen: false,
+                    hidden: axHidden,
+                    front: isFront,
+                    menuTried: true,
+                    alreadyReset: didResetFalseHidden
+                ) {
+                    didResetFalseHidden = true
+                    if tryResetFalseHidden() {
+                        deadline = max(deadline, ContinuousClock.now + .milliseconds(350))
+                        continue
+                    }
+                }
             }
             Thread.sleep(forTimeInterval: 0.05)
         } while true
@@ -443,7 +506,7 @@ public final class StealthGuard {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == weComPID
         let coverage = Self.frameCoverage(in: sample?.list, for: weComPID)
         let hidden = axHidden.map(String.init) ?? "unknown"
-        let detail = "phase=\(phase) windows=\(blockers) front=\(front) axHidden=\(hidden) requests=\(requests) lastAX=\(code) lastAppKit=\(appKit) menu=\(recovery ?? "none") coverage=\(coverage)"
+        let detail = "phase=\(phase) windows=\(blockers) front=\(front) axHidden=\(hidden) requests=\(requests) lastAX=\(code) lastAppKit=\(appKit) menu=\(recovery ?? "none") resetHidden=\(didResetFalseHidden) coverage=\(coverage)"
         Logger(subsystem: "com.local.WeComLoginHelper", category: "WindowVisibility").notice("\(detail, privacy: .public)")
         return false
     }
