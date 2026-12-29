@@ -18,6 +18,7 @@ private final class SettingsViewModel: ObservableObject {
     private let hotKeyManager: HotKeyManager
     private let historyCountProvider: () -> Int
     private let onClearHistory: () -> Void
+    private let onDisplayModeChange: (AppDisplayMode) -> Bool
     private let onSettingsChanged: () -> Void
     private let tryBeginWeComLocate: () -> Bool
     private let endWeComLocate: () -> Void
@@ -35,6 +36,8 @@ private final class SettingsViewModel: ObservableObject {
     @Published var shortcutStatusIsError: Bool = false
 
     // General
+    @Published var displayMode: AppDisplayMode = .menuBarAndDock
+    @Published var displayModeChangeFailed = false
     @Published var autoLoginOnQR: Bool = true
     @Published var launchAtLogin: Bool = false
     @Published var launchStatusMessage: String = ""
@@ -76,6 +79,7 @@ private final class SettingsViewModel: ObservableObject {
         hotKeyManager: HotKeyManager,
         historyCountProvider: @escaping () -> Int,
         onClearHistory: @escaping () -> Void,
+        onDisplayModeChange: @escaping (AppDisplayMode) -> Bool,
         onSettingsChanged: @escaping () -> Void,
         tryBeginWeComLocate: @escaping () -> Bool,
         endWeComLocate: @escaping () -> Void
@@ -84,6 +88,7 @@ private final class SettingsViewModel: ObservableObject {
         self.hotKeyManager = hotKeyManager
         self.historyCountProvider = historyCountProvider
         self.onClearHistory = onClearHistory
+        self.onDisplayModeChange = onDisplayModeChange
         self.onSettingsChanged = onSettingsChanged
         self.tryBeginWeComLocate = tryBeginWeComLocate
         self.endWeComLocate = endWeComLocate
@@ -101,6 +106,8 @@ private final class SettingsViewModel: ObservableObject {
             }
         }
 
+        displayMode = prefs.displayMode
+        displayModeChangeFailed = false
         autoLoginOnQR = prefs.autoLoginOnQR
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
         autoCheckUpdates = prefs.autoCheckUpdates
@@ -320,6 +327,16 @@ private final class SettingsViewModel: ObservableObject {
     }
 
     // MARK: - General Toggles
+
+    func setDisplayMode(_ mode: AppDisplayMode) {
+        guard onDisplayModeChange(mode) else {
+            displayModeChangeFailed = true
+            return
+        }
+        prefs.displayMode = mode
+        displayMode = mode
+        displayModeChangeFailed = false
+    }
 
     func setAutoLoginOnQR(_ value: Bool) {
         autoLoginOnQR = value
@@ -572,6 +589,30 @@ private struct GeneralHotKeysTab: View {
 
     var body: some View {
         Form {
+            Section {
+                Picker("显示模式", selection: Binding(
+                    get: { vm.displayMode },
+                    set: { vm.setDisplayMode($0) }
+                )) {
+                    Text("仅菜单栏").tag(AppDisplayMode.menuBarOnly)
+                    Text("菜单栏和 Dock 栏").tag(AppDisplayMode.menuBarAndDock)
+                    Text("仅 Dock 栏").tag(AppDisplayMode.dockOnly)
+                }
+                .pickerStyle(.segmented)
+
+                if vm.displayModeChangeFailed {
+                    Text("未能切换显示模式，已保留原设置。请重试。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(vm.displayMode.showsDock
+                        ? "点按 Dock 图标打开偏好设置，右键点按可截图、扫码或贴图。"
+                        : "找不到菜单栏图标时，在「应用程序」中再次打开助手即可进入偏好设置。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             ForEach(HotKeyCategory.allCases) { category in
                 Section {
                     ForEach(HotKeyAction.actions(in: category)) { action in
@@ -627,7 +668,7 @@ private struct GeneralHotKeysTab: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("开机自动启动")
-                        Text("开机即驻留菜单栏，截图、贴图、企微扫码一个软件全搞定")
+                        Text("登录 Mac 后自动启动助手，沿用所选的显示模式。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1040,6 +1081,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         hotKeyManager: HotKeyManager,
         historyCountProvider: @escaping () -> Int,
         onClearHistory: @escaping () -> Void,
+        onDisplayModeChange: @escaping (AppDisplayMode) -> Bool,
         onSettingsChanged: @escaping () -> Void,
         tryBeginWeComLocate: @escaping () -> Bool,
         endWeComLocate: @escaping () -> Void
@@ -1049,6 +1091,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             hotKeyManager: hotKeyManager,
             historyCountProvider: historyCountProvider,
             onClearHistory: onClearHistory,
+            onDisplayModeChange: onDisplayModeChange,
             onSettingsChanged: onSettingsChanged,
             tryBeginWeComLocate: tryBeginWeComLocate,
             endWeComLocate: endWeComLocate
@@ -1078,13 +1121,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func showAndFocus(focusCustomChat: Bool = false) {
-        viewModel.refreshFromPreferences()
+        if window?.isVisible != true {
+            viewModel.refreshFromPreferences()
+            window?.center()
+        }
         if focusCustomChat {
             viewModel.selectedTab = .wecom
             viewModel.focusCustomChatTrigger = UUID()
         }
         NSApp.activate(ignoringOtherApps: true)
-        window?.center()
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
     }

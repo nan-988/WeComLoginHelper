@@ -294,7 +294,7 @@ final class PinnedImagePanel: NSPanel {
         isClickThrough = enabled
         ignoresMouseEvents = enabled
         contentViewRef.setClickThrough(enabled)
-        contentViewRef.showBadge(enabled ? "已开启鼠标穿透（可在菜单栏恢复）" : "已恢复鼠标交互")
+        contentViewRef.showBadge(enabled ? "已开启鼠标穿透（可在助手菜单中恢复）" : "已恢复鼠标交互")
         onClickThroughChanged()
     }
 
@@ -938,7 +938,7 @@ private final class PinnedCardImageView: NSView {
         let alphaRoot = NSMenuItem(title: "透明度（或 ⌘+滚轮）", action: nil, keyEquivalent: "")
         alphaRoot.submenu = alphaMenu
         menu.addItem(alphaRoot)
-        menu.addItem(makeMenuItem("开启鼠标穿透（菜单栏可恢复）", action: #selector(handleToggleClickThrough)))
+        menu.addItem(makeMenuItem("开启鼠标穿透（可在助手菜单中恢复）", action: #selector(handleToggleClickThrough)))
         menu.addItem(.separator())
         menu.addItem(makeMenuItem("隐藏 / 显示全部贴图", action: #selector(handleToggleHideAll)))
         menu.addItem(makeMenuItem("关闭贴图 (Esc)", action: #selector(handleClose)))

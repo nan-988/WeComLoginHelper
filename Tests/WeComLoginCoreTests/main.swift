@@ -31,6 +31,52 @@ func runTest(_ name: String, _ body: () throws -> Void) {
     }
 }
 
+runTest("appDisplayModeAlwaysProvidesAnEntry") {
+    try expect(AppDisplayMode.allCases.count == 3, "unexpected display modes")
+    for mode in AppDisplayMode.allCases {
+        try expect(mode.showsMenuBar == (mode != .dockOnly), "incorrect menu bar state for \(mode)")
+        try expect(mode.showsDock == (mode != .menuBarOnly), "incorrect Dock state for \(mode)")
+    }
+}
+
+runTest("appDisplayModePersistsNewInstallDefaultAndExplicitChanges") {
+    let domain = "WeComLoginTests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    defaults.set(true, forKey: "NSWindowShouldDragOnGesture")
+    try expect(AppDisplayMode.load(from: defaults, domain: domain) == .menuBarAndDock, "new install needs both entries")
+    defaults.set(true, forKey: "WeComLoginHelper.hasShownWelcomeSettings")
+    try expect(AppDisplayMode.load(from: defaults, domain: domain) == .menuBarAndDock, "second launch changed the default")
+    for mode in AppDisplayMode.allCases {
+        mode.save(to: defaults)
+        let reopened = UserDefaults(suiteName: domain)!
+        try expect(AppDisplayMode.load(from: reopened, domain: domain) == mode, "lost saved mode \(mode)")
+    }
+}
+
+runTest("appDisplayModeKeepsEarlierInstallationsMenuOnly") {
+    let domain = "WeComLoginTests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    for key in ["WeComLoginHelper.hasShownWelcomeSettings", "WeComLoginHelper.lastUpdateCheckTimestamp",
+                "WeComLoginHelper.hotKeySpec", "NSStatusItem Preferred Position Item-0"] {
+        defaults.setPersistentDomain([key: 1], forName: domain)
+        try expect(AppDisplayMode.load(from: defaults, domain: domain) == .menuBarOnly, "missed old setting \(key)")
+        try expect(defaults.integer(forKey: key) == 1, "migration changed \(key)")
+        AppDisplayMode.dockOnly.save(to: defaults)
+        try expect(AppDisplayMode.load(from: defaults, domain: domain) == .dockOnly, "upgrade overrode user choice")
+    }
+}
+
+runTest("appDisplayModeRecoversUnknownValueWithBothEntries") {
+    let domain = "WeComLoginTests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    defaults.set("unknown", forKey: "WeComLoginHelper.displayMode")
+    defaults.set(true, forKey: "WeComLoginHelper.hasShownWelcomeSettings")
+    try expect(AppDisplayMode.load(from: defaults, domain: domain) == .menuBarAndDock, "lost the fallback entry")
+}
+
 runTest("loginCapsuleCentersOnScanDisplayAndClearsMenuBar") {
     let screen = CGRect(x: -1920, y: 200, width: 1840, height: 1048)
     for width: CGFloat in [240, 297, 360] {

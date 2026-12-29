@@ -35,9 +35,18 @@ public final class AppPreferences {
         static let autoCheckUpdates = "WeComLoginHelper.autoCheckUpdates"
         static let skippedUpdateVersion = "WeComLoginHelper.skippedUpdateVersion"
         static let lastUpdateCheckTimestamp = "WeComLoginHelper.lastUpdateCheckTimestamp"
+        static let hasShownWelcomeSettings = "WeComLoginHelper.hasShownWelcomeSettings"
     }
 
     public let presetChats = ["文件传输助手"]
+
+    var displayMode: AppDisplayMode {
+        get {
+            let domain = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+            return AppDisplayMode.load(from: .standard, domain: domain)
+        }
+        set { newValue.save(to: .standard) }
+    }
 
     public var targetChat: String {
         get { UserDefaults.standard.string(forKey: Key.targetChat) ?? "文件传输助手" }
@@ -356,6 +365,11 @@ public final class AppPreferences {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
         return Set(parsed)
+    }
+
+    public var hasShownWelcomeSettings: Bool {
+        get { UserDefaults.standard.bool(forKey: Key.hasShownWelcomeSettings) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.hasShownWelcomeSettings) }
     }
 
     private func boolOrDefault(_ key: String, defaultValue: Bool) -> Bool {

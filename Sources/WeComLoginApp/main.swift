@@ -5,6 +5,13 @@ import Foundation
 import UniformTypeIdentifiers
 @preconcurrency import WeComLoginCore
 
+// The Dock can invoke an action without passing the original menu item as sender.
+@MainActor
+private final class HistoryMenuItem: NSMenuItem {
+    var onRepin: (() -> Void)?
+    @objc func repin() { onRepin?() }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = AppPreferences.shared
@@ -29,7 +36,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AXHelper.setDefaultMessagingTimeout(1.0)
         Notifier.shared.requestAuthorization()
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let displayMode = prefs.displayMode
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.autosaveName = "WeComLoginHelper.StatusItem"
+        if !applyDisplayMode(displayMode) {
+            statusItem.isVisible = true
+            prefs.displayMode = NSApp.activationPolicy() == .regular ? .menuBarAndDock : .menuBarOnly
+        }
         setStatusIcon("qrcode.viewfinder", tooltip: "企微登录助手")
 
         let menu = NSMenu()
@@ -93,6 +106,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         syncTrafficLightGuard()
         rebuildMenu(menu)
+
+        let axGranted = AXHelper.isAccessibilityTrusted()
+        let screenGranted = ScreenCaptureService.hasScreenRecordingPermission()
+        let shouldShowInitialSettings = !axGranted || (!prefs.hasShownWelcomeSettings && !screenGranted)
+        prefs.hasShownWelcomeSettings = true
+        if shouldShowInitialSettings {
+            DispatchQueue.main.async { [weak self] in
+                self?.ensureSettingsController().showAndFocus(focusCustomChat: false)
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        ensureSettingsController().showAndFocus(focusCustomChat: false)
+        return false
+    }
+
+    private func applyDisplayMode(_ mode: AppDisplayMode) -> Bool {
+        let policy: NSApplication.ActivationPolicy = mode.showsDock ? .regular : .accessory
+        if NSApp.activationPolicy() != policy {
+            let window = settingsController?.window
+            let restoreFocus = !mode.showsDock && window?.isKeyWindow == true
+            guard NSApp.setActivationPolicy(policy) else { return false }
+            if restoreFocus, let window {
+                // AppKit may deactivate the app just after removing its Dock icon.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    guard window.isVisible, !window.isKeyWindow, window.attachedSheet == nil else { return }
+                    NSApp.activate(ignoringOtherApps: true)
+                    window.makeKeyAndOrderFront(nil)
+                }
+            }
+        }
+        statusItem.isVisible = mode.showsMenuBar
+        if mode.showsDock && NSApp.mainMenu == nil {
+            installApplicationMenu()
+        }
+        return true
+    }
+
+    private func installApplicationMenu() {
+        let mainMenu = NSMenu()
+        let appMenu = NSMenu(title: "企微登录助手")
+        mainMenu.addItem(withTitle: appMenu.title, action: nil, keyEquivalent: "").submenu = appMenu
+        appMenu.addItem(withTitle: "偏好设置…", action: #selector(onOpenSettings), keyEquivalent: ",").target = self
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出企微登录助手", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        NSApp.mainMenu = mainMenu
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        addCaptureItems(to: menu)
+        addPinAndHistoryItems(to: menu, screenCapGranted: ScreenCaptureService.hasScreenRecordingPermission())
+        menu.addItem(.separator())
+        addSettingsItems(to: menu)
+        return menu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -125,6 +196,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
 
+        let screenCapGranted = ScreenCaptureService.hasScreenRecordingPermission()
+        addCaptureItems(to: menu)
+        addExtraCaptureItems(to: menu)
+        addPinAndHistoryItems(to: menu, screenCapGranted: screenCapGranted)
+        menu.addItem(.separator())
+        addChatMenu(to: menu)
+        addSettingsItems(to: menu)
+        addPermissionAndQuitItems(to: menu, screenCapGranted: screenCapGranted)
+    }
+
+    private func addCaptureItems(to menu: NSMenu) {
         let smartTitle: String
         if isRunning {
             smartTitle = "正在后台处理…"
@@ -146,7 +228,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         captureOnlyItem.target = self
         captureOnlyItem.isEnabled = !isBusy && overlayController == nil
         menu.addItem(captureOnlyItem)
+    }
 
+    private func addExtraCaptureItems(to menu: NSMenu) {
         let autoCopyItem = NSMenuItem(
             title: "截屏并自动复制\(shortcutSuffix(for: .captureAndCopy))",
             action: #selector(onSelectCaptureAndCopy),
@@ -181,7 +265,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         repeatItem.target = self
         repeatItem.isEnabled = lastCaptureSelection != nil && !isBusy && overlayController == nil
         menu.addItem(repeatItem)
+    }
 
+    private func addPinAndHistoryItems(to menu: NSMenu, screenCapGranted: Bool) {
         let pastePinItem = NSMenuItem(
             title: "剪贴板贴图\(shortcutSuffix(for: .pasteToPin))",
             action: #selector(onSelectPasteToPin),
@@ -190,7 +276,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pastePinItem.target = self
         menu.addItem(pastePinItem)
 
-        let screenCapGranted = ScreenCaptureService.hasScreenRecordingPermission()
         if !screenCapGranted {
             let legacyItem = NSMenuItem(title: "备用：仅扫码登录（免录屏权限）", action: #selector(onSelectLegacyLogin), keyEquivalent: "")
             legacyItem.target = self
@@ -243,9 +328,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             fmt.dateFormat = "HH:mm:ss"
             for (idx, entry) in captureHistory.entries.enumerated() {
                 let title = "\(idx + 1). \(fmt.string(from: entry.timestamp))  (\(entry.renderedImage.width)×\(entry.renderedImage.height))"
-                let item = NSMenuItem(title: title, action: #selector(onRepinHistory(_:)), keyEquivalent: "")
-                item.target = self
-                item.tag = idx
+                let item = HistoryMenuItem(title: title, action: #selector(HistoryMenuItem.repin), keyEquivalent: "")
+                item.target = item
+                item.onRepin = { [weak self, id = entry.id] in self?.repinHistory(id: id) }
                 historyMenu.addItem(item)
             }
             historyMenu.addItem(.separator())
@@ -257,9 +342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             historyRoot.submenu = historyMenu
             menu.addItem(historyRoot)
         }
+    }
 
-        menu.addItem(.separator())
-
+    private func addChatMenu(to menu: NSMenu) {
         let chatMenu = NSMenu()
         for chat in prefs.allChatOptions {
             let item = NSMenuItem(title: chat, action: #selector(onSelectChat(_:)), keyEquivalent: "")
@@ -276,7 +361,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let chatRoot = NSMenuItem(title: "传话会话（\(prefs.targetChat)）", action: nil, keyEquivalent: "")
         chatRoot.submenu = chatMenu
         menu.addItem(chatRoot)
+    }
 
+    private func addSettingsItems(to menu: NSMenu) {
         let prefsItem = NSMenuItem(
             title: "偏好设置…\(shortcutSuffix(for: .openPreferences))",
             action: #selector(onOpenSettings),
@@ -294,7 +381,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let updateItem = NSMenuItem(title: updateTitle, action: #selector(onCheckForUpdates), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
+    }
 
+    private func addPermissionAndQuitItems(to menu: NSMenu, screenCapGranted: Bool) {
         let axTrusted = AXHelper.isAccessibilityTrusted()
         if axTrusted && screenCapGranted {
             let readyItem = NSMenuItem(title: "通行证：权限已全部就绪", action: nil, keyEquivalent: "")
@@ -334,6 +423,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.rebuildMenu(menu)
                 }
             },
+            onDisplayModeChange: { [weak self] mode in
+                self?.applyDisplayMode(mode) ?? false
+            },
             onSettingsChanged: { [weak self] in
                 guard let self else { return }
                 self.syncTrafficLightGuard()
@@ -367,8 +459,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onDisableAllClickThrough() { PinWindowManager.shared.disableAllClickThrough() }
     @objc private func onCloseAllPins() { PinWindowManager.shared.closeAll() }
 
-    @objc private func onRepinHistory(_ sender: NSMenuItem) {
-        guard let entry = captureHistory.entry(at: sender.tag) else { return }
+    private func repinHistory(id: UUID) {
+        guard let entry = captureHistory.entries.first(where: { $0.id == id }) else { return }
         let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
         let size = entry.selectionRect.size
         let origin = NSPoint(
@@ -561,7 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             flashIcon("exclamationmark.triangle")
             Notifier.shared.notify(
                 title: "需要屏幕录制权限",
-                body: "请在系统设置 → 隐私与安全性 → 屏幕录制中勾选「企微登录助手」，或使用菜单栏「备用：仅扫码登录（免录屏权限）」。"
+                body: "请在系统设置 → 隐私与安全性 → 屏幕录制中勾选「企微登录助手」，或在助手菜单中选择「备用：仅扫码登录（免录屏权限）」。"
             )
             return
         }
@@ -1015,7 +1107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setStatusIcon(_ symbolName: String, tooltip: String) {
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
+            let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
+            image?.isTemplate = true
+            button.image = image
             button.toolTip = tooltip
         }
     }
@@ -1033,7 +1127,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
     let delegate = AppDelegate()
     app.delegate = delegate
     app.run()
